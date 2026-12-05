@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """公共工具函数。
 
-提供会话上下文定位、workspace 解析、ToolChunk 结果封装、
+提供会话上下文定位、workspace 解析、SDK ToolResult 结果封装、
 整数参数兼容解析、日志尾部读取等工具共享的底层能力。
 """
 
@@ -9,10 +9,15 @@ import json
 import logging
 import os
 import re
+from contextvars import ContextVar
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+# SDK 调用链注入的 ToolContext（仅工具调用期间有效）；无注入时回落内核
+# contextvar。ContextVar 定义在底层模块，避免与 plugin.py 循环导入。
+_CALL_CTX: ContextVar = ContextVar("process_tools_sdk_context", default=None)
 
 # ── 常量 ──────────────────────────────────────────────────
 
@@ -25,10 +30,25 @@ DEFAULT_MAX_CHARS = 2048
 def get_current_context() -> Tuple[str, str, str]:
     """获取当前工具调用的 (agent_id, user_id, session_id) 上下文。
 
-    读取 QwenPaw 内核 contextvar（由 ContextVarsSetupHook 每次请求注入）。
-    工具必须在请求处理协程内调用本函数；后台任务通过 asyncio.Task 创建时的
-    context 快照继承，同样可读。取不到时回落为 "default"。
+    优先读 plugin._wrap 注入的 SDK ToolContext（workspace_id=agent_id、
+    session_id 同源）；user_id 是 SDK 公共面缺口，仍从内核 contextvar 补。
+    无注入（单测/直调/启动清理）时回落 QwenPaw 内核 contextvar；
+    两者都取不到时回落为 "default"。
     """
+    ctx = _CALL_CTX.get()
+    if ctx is not None:
+        try:
+            from qwenpaw.app.agent_context import get_current_user_id
+
+            user_id = get_current_user_id() or "default"
+        except Exception:
+            user_id = "default"
+        return (
+            str(getattr(ctx, "workspace_id", "") or "default"),
+            str(user_id),
+            str(getattr(ctx, "session_id", "") or "default"),
+        )
+
     try:
         from qwenpaw.app.agent_context import (
             get_current_agent_id,
@@ -317,39 +337,30 @@ def format_error(action: str, reason: str = "", suggestion: str = "") -> str:
     return "\n".join(p for p in parts if p)
 
 
-_ToolChunk = None
-_ToolResultState = None
-_TextBlock = None
+_ToolResult = None
 
 
-def _import_toolchunk():
-    """延迟导入 agentscope 类型，避免模块级依赖。"""
-    global _ToolChunk, _ToolResultState, _TextBlock
-    if _ToolChunk is None:
-        from agentscope.message import ToolResultState, TextBlock
-        from agentscope.tool import ToolChunk
+def _import_toolresult():
+    """延迟导入 SDK ToolResult，避免模块级 qwenpaw 依赖。"""
+    global _ToolResult
+    if _ToolResult is None:
+        from qwenpaw.plugins.tools import ToolResult
 
-        _ToolChunk = ToolChunk
-        _ToolResultState = ToolResultState
-        _TextBlock = TextBlock
+        _ToolResult = ToolResult
 
 
-def make_success(text: str) -> "ToolChunk":
-    """构建成功结果 ToolChunk。
+def make_success(text: str) -> "ToolResult":
+    """构建成功结果 SDK ToolResult。
 
     Args:
         text: 显示文本内容
     """
-    _import_toolchunk()
-    return _ToolChunk(
-        is_last=True,
-        state=_ToolResultState.SUCCESS,
-        content=[_TextBlock(type="text", text=text)],
-    )
+    _import_toolresult()
+    return _ToolResult.text(text, is_error=False)
 
 
-def make_error(text: str, reason: str = "", suggestion: str = "") -> "ToolChunk":
-    """构建错误结果 ToolChunk。支持两种调用方式：
+def make_error(text: str, reason: str = "", suggestion: str = "") -> "ToolResult":
+    """构建错误结果 SDK ToolResult。支持两种调用方式：
     - make_error("错误文本")
     - make_error("操作名", "原因", "建议")  # 自动调用 format_error 拼接
 
@@ -358,14 +369,10 @@ def make_error(text: str, reason: str = "", suggestion: str = "") -> "ToolChunk"
         reason: 当提供时，与 text 一起传给 format_error
         suggestion: 当提供时，传给 format_error
     """
-    _import_toolchunk()
+    _import_toolresult()
     if reason:
         text = format_error(text, reason, suggestion)
-    return _ToolChunk(
-        is_last=True,
-        state=_ToolResultState.ERROR,
-        content=[_TextBlock(type="text", text=text)],
-    )
+    return _ToolResult.text(text, is_error=True)
 
 
 # ── 参数兼容解析 ──────────────────────────────────────────
@@ -520,9 +527,6 @@ def _auto_codec() -> str:
         except LookupError:
             continue
     return "utf-8"
-
-    return "utf-8"
-
 
 
 def parse_argv(value) -> Tuple[Optional[list], Optional[str]]:
@@ -805,6 +809,20 @@ def mojibake_hint(text: str) -> str:
 
 
 # ── 日志尾部读取 ──────────────────────────────────────────
+def count_log_lines(path: str) -> int:
+    """统计完整日志的总行数（流式读取，不把大日志一次性装进内存）。
+
+    用于 exec 前台截断提示里的「共 N 行」；读不到文件时返回 0，
+    绝不因为附属提示失败而拖垮主流程。
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return sum(1 for _ in f)
+    except OSError:
+        return 0
+
+
+
 
 
 def read_log_tail(path: str, tail_lines: int = 20, max_bytes: int = 65536) -> Tuple[list, int]:

@@ -44,7 +44,7 @@ QwenPaw 内置的 `execute_shell_command` 是为「快速命令」设计的，�
 | 进程交互 | 无 | stdin 写入 / stdout 环形缓冲增量读 |
 | 多进程 | 无概念 | `#N` 编号管理（永不复用），批量等待与操作 |
 | 大输出 | 全量挤进上下文 | 净化日志落盘，按需读尾部（省 token） |
-| 进程终止 | 仅超时自动杀 | `sigint` / `sigkill` 精确控制（杀整棵进程树） |
+| 进程终止 | 仅超时自动杀 | `sigint` / `sigkill` 精确控制（杀整棵进程树）；前台超时不杀、自动转后台，需显式 `send_sigkill` 终止 |
 
 ## 典型用法
 
@@ -88,7 +88,7 @@ qwenpaw app
 
 > - 无任何外部 pip 依赖（纯标准库 + QwenPaw 自带模块），装完即用。
 > - ⚠️ `qwenpaw plugin install <URL>` 仅支持 **zip 归档**；Git 仓库请先 clone 到本地再按路径安装。
-> - 依赖 QwenPaw 2.2.0 – 2.9.0。
+> - 依赖 QwenPaw 2.3.0 – 2.99.0（公共插件 SDK 1.0.0，从 2.3.0 起支持）。
 
 ## 跨平台行为
 

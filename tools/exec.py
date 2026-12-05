@@ -11,6 +11,7 @@ from typing import Optional, Union
 try:
     from ..manager import get_manager
     from ..utils import (
+        count_log_lines,
         escape_ctrl,
         get_tool_base_dir,
         make_error,
@@ -29,6 +30,7 @@ try:
 except ImportError:  # 兼容 pytest 直接以项目根导入
     from manager import get_manager
     from utils import (
+        count_log_lines,
         escape_ctrl,
         get_tool_base_dir,
         make_error,
@@ -49,6 +51,83 @@ logger = logging.getLogger(__name__)
 
 OUTPUT_HARD_CAP = 16384  # 前台输出字符上限（超出落日志给路径）
 
+# 宿主 cancel 协作桥：无 coordinator（SDK 直调 / 单测）时安全返回 None。
+try:
+    from qwenpaw.tool_calls import get_call_context
+except ImportError:  # pragma: no cover — 非 QwenPaw 宿主环境
+    def get_call_context():  # type: ignore[misc]
+        return None
+
+
+async def _wait_race(mp, wait_timeout):
+    """前台等待的三段竞速：正常退出 / 协作取消 / 插件超时。
+
+    返回 ``(rc, cancelled)``：
+      - ``(int, False)`` 正常退出；
+      - ``(None, False)`` 插件 timeout 到期（进程仍 running，转后台）；
+      - ``(None, True)``  宿主 cancel_event 置位（协作取消）。
+
+    唯一杀点在调用方（取消分支），本函数不杀进程。协作桥 task 必须
+    在 finally 里无条件取消并回收，避免宽限期内没协作、强制取消又漏网。
+    """
+    ctx = get_call_context()
+    waiter = None
+    wait_task = None
+    if ctx is not None:
+        async def _on_cancel():
+            await ctx.cancel_event.wait()
+        waiter = asyncio.create_task(_on_cancel())
+    try:
+        if waiter is None:
+            rc = await mp.wait(timeout=wait_timeout)
+            return rc, False
+        wait_task = asyncio.create_task(mp.wait(timeout=wait_timeout))
+        done, pending = await asyncio.wait(
+            {wait_task, waiter},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if waiter in done:
+            return None, True
+        return wait_task.result(), False
+    finally:
+        # 无条件回收两个 task：取消命中时 wait_task 仍在 pending，必须取消，
+        # 否则 unawaited task 泄漏 + 事件循环关闭告警。
+        for t in (waiter, wait_task):
+            if t is not None and not t.done():
+                t.cancel()
+        to_gather = [t for t in (waiter, wait_task) if t is not None]
+        if to_gather:
+            await asyncio.gather(*to_gather, return_exceptions=True)
+
+
+def _background_on_timeout_message(mp, timeout, shell_line, enc_note, mo_chars=0) -> dict:
+    """前台超时：进程留后台，返回 success 文案（不杀、不含「已终止」）。"""
+    lines, _size = mp.get_log_tail(20)
+    tail = "\n".join(lines) if lines else ""
+    # 与正常退出分支一致应用 max_output_chars（schema 契约）
+    if mo_chars > 0 and len(tail) > mo_chars:
+        tail = tail[:mo_chars] + "\n<<<TRUNCATED>>>"
+    hint = mojibake_hint(tail)
+    out_part = (
+        f"\n————以下为输出末尾————\n{tail}" if lines else "\n（无输出）"
+    )
+    label = f"「{escape_ctrl(mp.name)}」" if mp.name else ""
+    # status 动态读：_monitor 异步更新，超时边缘退出时不硬编码 running
+    return make_success(
+        f"进程 #{mp.num}{label} 前台等待 {timeout} 秒超时，不再前台等待、留在后台"
+        f"（pid={mp.pid}，当前 status={mp.status}）\n"
+        f"命令：{escape_ctrl(truncate_line(mp.command, 120))}\n"
+        f"{shell_line}"
+        f"{enc_note}\n"
+        f"日志：{mp.log_path}\n"
+        f"后续：process_tools_check({mp.num}) 看状态 / "
+        f"process_tools_wait({mp.num}) 继续等 / "
+        f"process_tools_notice({mp.num}) 挂完成通知 / "
+        f"process_tools_communicate({mp.num}, send_sigkill) 主动终止"
+        + (f"\n{hint}" if hint else "")
+        + out_part,
+    )
+
 
 async def process_tools_exec(
     command: Union[str, list],
@@ -65,12 +144,12 @@ async def process_tools_exec(
     no_shell: bool = False,
     shell: str = "auto",
 ):
-    """启动一条 shell 命令作为托管进程运行。background=False 前台等待结束后返回净化输出（超时自动杀进程）；background=True 立即返回进程编号，进程后台持续运行。detach=True 启动不受托管的 OS 进程（只回 PID，托管能力全部失效）；no_shell=True 时 command 传 argv 列表原生直启。
+    """启动一条 shell 命令作为托管进程运行。background=False 前台等待结束后返回净化输出（超时不杀进程，自动转入后台继续运行）；background=True 立即返回进程编号，进程后台持续运行。detach=True 启动不受托管的 OS 进程（只回 PID，托管能力全部失效）；no_shell=True 时 command 传 argv 列表原生直启。
 
     Args:
         command: 要执行的 shell 命令字符串（语法随 shell 参数，跨平台自行负责）；no_shell=True 时改传 argv 列表（如 ["python", "-c", "print(1)"]，或其 JSON 数组字符串）。
         background: 是否后台运行。False=前台等待结束再返回（默认），True=启动后立即返回进程编号。
-        timeout: 前台模式等待秒数，超时后强杀进程并返回超时前输出末尾倒数 20 行。0 或负数表示永不超时一直等。后台模式忽略此参数。
+        timeout: 前台模式等待秒数，超时不杀进程，自动转入后台继续运行，返回超时前输出末尾倒数 20 行（success 语义）。0 或负数表示永不超时一直等。后台模式忽略此参数。
         cwd: 工作目录，相对路径相对于第一个项目目录（未配置项目目录时相对于 workspace）。空串表示使用项目目录（未配置时 workspace）。
         max_output_chars: 前台模式返回输出的字符上限，超出则截断并提示完整日志路径，上限 16384。
         name: 给人看的进程标签（≤80 字符），出现在 exec/check/list 与通知里，多进程并跑时方便认亲；纯展示不影响执行。
@@ -270,33 +349,30 @@ async def process_tools_exec(
     start_ts = time.time()
     wait_timeout: Optional[float] = float(timeout) if timeout > 0 else None
     try:
-        rc = await mp.wait(timeout=wait_timeout)
+        rc, cancelled = await _wait_race(mp, wait_timeout)
     except asyncio.CancelledError:
-        # 被外部取消（用户点停止等）：尽力 kill + 短等，绝不留孤儿
-        try:
-            await asyncio.shield(mp.kill())
-        except Exception:  # noqa: BLE001
-            pass
+        # 强制取消兜底（复审 M4）：绕过 cancel_event 直接 task.cancel() 时，
+        # 宿主 coordinator 已 set cancel_event 的路径会更好，但不依赖它——
+        # 这里尽力 kill，_killed_by_us 由 kill() 自身置位，不重复杀。
+        if not mp._killed_by_us:
+            try:
+                await asyncio.shield(mp.kill())
+            except Exception:  # noqa: BLE001 — 保底：kill 异常不能顶替原 CancelledError
+                pass
         raise
+    if cancelled:
+        # 协作取消（用户点停止 / cancel_event）：唯一杀点在这里。
+        # 上抛 CancelledError 让宿主按 cancel reason 收口；except 分支靠
+        # _killed_by_us 避免重复杀。
+        await asyncio.shield(mp.kill())
+        raise asyncio.CancelledError("tool cancelled")
 
     if rc is None and wait_timeout is not None:
-        # 超时 → 杀进程 → 返回超时前输出末尾 20 行 + 自解释建议。
-        # 插件文本（超时说明/建议/乱码提示）全部留在元信息区（分隔线之前），
-        # 输出段只放程序输出——建议文案绝不能贴在输出末尾被当成程序 stdout。
-        note = await mp.kill()
-        lines, _size = mp.get_log_tail(20)
-        tail = "\n".join(lines) if lines else ""
-        hint = mojibake_hint(tail)
-        out_part = (
-            f"\n————以下为输出末尾————\n{tail}" if lines else "\n（无输出）"
-        )
-        return make_error(
-            f"命令执行失败：等待 {timeout} 秒超时，进程已被终止（{note}）。"
-            "如果是长时间任务，可加大 timeout 或改用 background=True 后台运行；"
-            f"完整日志：{mp.log_path}。"
-            + (f"\n{hint}" if hint else "")
-            + out_part,
-        )
+        # 超时 → 不杀，留后台（0.8.0 语义变更）→ success 文案。
+        # 插件文本全部留在元信息区（分隔线之前），输出段只放程序输出。
+        return _background_on_timeout_message(mp, timeout, shell_line, enc_note, mo_chars)
+
+    # 正常退出（rc 非 None）——沿用既有成功返回分支
 
     elapsed = time.time() - start_ts
     mins, secs = divmod(int(elapsed), 60)
@@ -311,11 +387,18 @@ async def process_tools_exec(
         + (f"\n{hint}" if hint else "")
     )
     if len(output) > mo_chars:
+        # 续读锚点：被截断的那一行（含半行）从 1 开始计数；总行数按真实
+        # 日志文件流式统计，不用 get_log_text() 的省略版（大日志中间会
+        # 插入省略标记，行数会失真）。
+        shown = output[:mo_chars]
+        start_line = shown.count("\n") + 1
+        total_lines = count_log_lines(mp.log_path)
         return make_success(
-            f"{header}\n（输出超出 {mo_chars} 字符，以下截断，"
-            f"完整日志：{mp.log_path}）\n"
+            f"{header}\n（输出超出 {mo_chars} 字符，超出部分截断；"
+            f"如需更多可从完整日志第 {start_line} 行开始读取，"
+            f"共 {total_lines} 行。完整日志路径：{mp.log_path}）\n"
             "————以下为stdout/stderr输出————\n"
-            f"{output[:mo_chars]}\n<<<TRUNCATED>>>"
+            f"{shown}\n<<<TRUNCATED>>>"
         )
     text = (
         f"{header}\n————以下为stdout/stderr输出————\n{output}"

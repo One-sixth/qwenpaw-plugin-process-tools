@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "process_tools_exec",
-      "description": "启动一条 shell 命令作为托管进程运行。background=False 前台等待结束后返回净化输出（超时自动杀进程）；background=True 立即返回进程编号，进程后台持续运行。detach=True 启动不受托管的 OS 进程（只回 PID，托管能力全部失效）；no_shell=True 时 command 传 argv 列表原生直启。",
+      "description": "启动一条 shell 命令作为托管进程运行。background=False 前台等待结束后返回净化输出（超时不杀进程，自动转入后台继续运行）；background=True 立即返回进程编号，进程后台持续运行。detach=True 启动不受托管的 OS 进程（只回 PID，托管能力全部失效）；no_shell=True 时 command 传 argv 列表原生直启。",
       "parameters": {
         "properties": {
           "command": {
@@ -25,7 +25,7 @@
           },
           "timeout": {
             "default": 60,
-            "description": "前台模式等待秒数，超时后强杀进程并返回超时前输出末尾倒数 20 行。0 或负数表示永不超时一直等。后台模式忽略此参数。",
+            "description": "前台模式等待秒数，超时不杀进程，自动转入后台继续运行，返回超时前输出末尾倒数 20 行（success 语义）。0 或负数表示永不超时一直等。后台模式忽略此参数。",
             "type": "integer"
           },
           "cwd": {
@@ -83,7 +83,8 @@
         "required": [
           "command"
         ],
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false
       }
     }
   },
@@ -100,7 +101,8 @@
             "type": "integer"
           }
         },
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false
       }
     }
   },
@@ -123,7 +125,8 @@
         "required": [
           "process_id"
         ],
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false
       }
     }
   },
@@ -151,7 +154,8 @@
         "required": [
           "process_id"
         ],
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false
       }
     }
   },
@@ -199,7 +203,8 @@
           "process_id",
           "action"
         ],
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false
       }
     }
   },
@@ -227,7 +232,8 @@
         "required": [
           "process_id"
         ],
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false
       }
     }
   }

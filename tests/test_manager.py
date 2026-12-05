@@ -10,6 +10,7 @@ import pytest
 from helpers import py_cmd, run
 from manager import (
     RING_LIMIT,
+    ManagedProcess,
     STATUS_COMPLETED,
     STATUS_FAILED,
     STATUS_KILLED,
@@ -449,3 +450,145 @@ def test_cleanup_removes_old_counters(tmp_dir):
     assert removed == 2
     assert not os.path.exists(old_cnt) and not os.path.exists(old_log)
     assert os.path.exists(new_cnt) and os.path.exists(new_log)
+
+
+def test_get_log_text_uses_character_count_for_unicode(tmp_dir):
+    """大中文日志按字符裁头尾，省略计数不得为负、head/tail 不重叠。"""
+    log_path = os.path.join(tmp_dir, "big-unicode.log")
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write("中" * 1000)  # 字符 1000，UTF-8 字节 3000
+
+    mp = ManagedProcess(
+        1, "probe", ("a", "u", "s"), tmp_dir, log_path,
+    )
+    out = mp.get_log_text(max_chars=100)
+    assert "中间省略" in out
+    assert "字符" in out
+    assert "字节" not in out
+    assert "<<中间省略 900 字符>>" in out
+    head, rest = out.split("\n<<", 1)
+    tail = rest.split(">>\n", 1)[1]
+    assert head.count("中") == 50 and tail.count("中") == 50  # 不重叠
+
+
+# ── P0 杀组：缓存 pgid（底稿 §4.1 实验 B2）──────────────────
+# 期望值用独立固定常量，不读 mp._pgid 自身（避免自证测试）。
+
+import signal as _signal
+from unittest import mock as _mock
+
+_FIXED_PGID = 424242  # 独立常量，绝不由被测对象反推
+
+
+def _pgid_probe(tmp_dir):
+    """构造一个未 start 的 ManagedProcess，手动注入缓存 pgid。
+    不 spawn 真进程——只钉「getpgid 不被调用、killpg 用缓存值」。
+    """
+    mp = ManagedProcess(
+        1, "pgid-probe", ("a", "u", "s"), tmp_dir,
+        os.path.join(tmp_dir, "pgid-probe.log"),
+    )
+    mp._pgid = _FIXED_PGID
+    return mp
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 进程组语义专测")
+def test_pgid_initialized_none_in_init(tmp_dir):
+    mp = ManagedProcess(1, "probe", ("a", "u", "s"), tmp_dir,
+                        os.path.join(tmp_dir, "p.log"))
+    assert mp._pgid is None, "未 start 的实例必须有 _pgid=None（不能 AttributeError）"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 进程组语义专测")
+def test_kill_uses_cached_pgid_not_getpgid(tmp_dir, monkeypatch):
+    async def main():
+        mp = _pgid_probe(tmp_dir)
+        calls = []
+        real_sleep = asyncio.sleep
+
+        async def fake_sleep(_secs):
+            return await real_sleep(0)  # 不等 KILL_GRACE
+
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        with _mock.patch("os.getpgid", side_effect=AssertionError(
+                "kill() 不得再调 getpgid——主进程回收后会 ESRCH")) as gp, \
+             _mock.patch("os.killpg") as kp, \
+             _mock.patch.object(mp, "wait", return_value=0):
+            # _proc 需存在（kill() 断言），用假对象只验 killpg 调用
+            mp._proc = _mock.MagicMock()
+            note = await mp.kill()
+        gp.assert_not_called()
+        kp.assert_called_once_with(_FIXED_PGID, _signal.SIGKILL)
+        assert str(_FIXED_PGID) in note
+        mp._proc.kill.assert_not_called()  # 缓存 pgid 有效时不该走主进程兜底
+
+    run(main())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 进程组语义专测")
+def test_kill_process_lookup_error_reports_not_silent(tmp_dir, monkeypatch):
+    async def main():
+        mp = _pgid_probe(tmp_dir)
+        calls = []
+        real_sleep = asyncio.sleep
+
+        async def fake_sleep(_secs):
+            return await real_sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        with _mock.patch("os.killpg", side_effect=ProcessLookupError), \
+             _mock.patch.object(mp, "wait", return_value=0):
+            mp._proc = _mock.MagicMock()
+            note = await mp.kill()
+        assert "已不存在" in note, "ProcessLookupError 必须显式回报而非静默 pass"
+        mp._proc.kill.assert_not_called()
+
+    run(main())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 进程组语义专测")
+def test_kill_oserror_falls_back_to_proc_kill(tmp_dir, monkeypatch):
+    async def main():
+        mp = _pgid_probe(tmp_dir)
+        real_sleep = asyncio.sleep
+
+        async def fake_sleep(_secs):
+            return await real_sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        pid_const = 999  # 独立常量，不从被测对象反推
+        with _mock.patch("os.killpg", side_effect=PermissionError("EPERM")), \
+             _mock.patch.object(mp, "wait", return_value=0):
+            mp._proc = _mock.MagicMock()
+            mp._proc.pid = pid_const
+            note = await mp.kill()
+        assert "已 SIGKILL 主进程" in note and str(pid_const) in note
+        mp._proc.kill.assert_called_once()  # EPERM 时仍须 proc.kill() 兜底不留活孤儿
+
+    run(main())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 进程组语义专测")
+def test_signal_interrupt_group_uses_cached_pgid(tmp_dir):
+    mp = _pgid_probe(tmp_dir)
+    mp._proc = _mock.MagicMock()
+    mp._proc.pid = 999  # 主进程 pid 与缓存 pgid 不同，钉死用的是缓存值
+    with _mock.patch("os.getpgid", side_effect=AssertionError("不得调用 getpgid")), \
+         _mock.patch("os.killpg") as kp:
+        note = mp.signal_interrupt(group=True)
+    kp.assert_called_once_with(_FIXED_PGID, _signal.SIGINT)
+    assert str(_FIXED_PGID) in note
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 进程组语义专测")
+def test_emergency_stop_uses_cached_pgid(tmp_dir):
+    """复审 M3：_emergency_stop 第三处 pgid 替换也须用缓存值。
+    调用点在 _monitor 内且前有 assert _proc is not None，故不测 _proc=None。
+    """
+    mp = _pgid_probe(tmp_dir)
+    mp._proc = _mock.MagicMock()
+    with _mock.patch("os.getpgid", side_effect=AssertionError("不得调用 getpgid")), \
+         _mock.patch("os.killpg") as kp:
+        mp._emergency_stop()
+    kp.assert_called_once_with(_FIXED_PGID, _signal.SIGKILL)
+    mp._proc.kill.assert_called_once()  # POSIX 兜底仍调（同步版不强求宽限）

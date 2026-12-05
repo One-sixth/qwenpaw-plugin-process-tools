@@ -11,44 +11,50 @@
   },
   "dependencies": [],
   "qwenpaw_version": {
-    "min": "2.2.0",
-    "max": "2.9.0"
+    "min": "2.3.0",
+    "max": "2.99.0"
+  },
+  "sdk": {
+    "version": "1.0.0",
+    "capabilities": [
+      "tools"
+    ]
   },
   "meta": {
     "tools": [
       {
         "name": "process_tools_exec",
-        "description": "启动托管 shell 进程（前台等待/后台运行），输出落净化日志。",
+        "description": "启动一条 shell 命令作为托管进程运行。background=False 前台等待结束后返回净化输出（超时不杀进程，自动转入后台继续运行）；background=True 立即返回进程编号，进程后台持续运行。detach=True 启动不受托管的 OS 进程（只回 PID，托管能力全部失效）；no_shell=True 时 command 传 argv 列表原生直启。",
         "icon": "🚀",
         "category": "runtime"
       },
       {
         "name": "process_tools_list",
-        "description": "列出当前会话的全部托管进程（编号/状态/时长/命令）。",
+        "description": "列出当前会话的托管进程，每行：编号、状态、退出码、运行时长、命令摘要。\n已注册通知的运行中进程带 🔔 标记。",
         "icon": "📋",
         "category": "runtime"
       },
       {
         "name": "process_tools_check",
-        "description": "查看进程状态、退出码、运行时长与输出日志尾部。",
+        "description": "查看某个托管进程的当前状态：状态、退出码、已运行时长、命令、日志路径，以及输出日志末尾若干行。已结束进程同样可查。",
         "icon": "🔍",
         "category": "runtime"
       },
       {
         "name": "process_tools_wait",
-        "description": "前台主动等待一个或一批后台进程结束（all 语义，超时不杀进程）。",
+        "description": "前台等待一个或一批后台进程结束（all 语义：全部结束才返回）。超时只报「仍运行中」，绝不杀进程。已结束进程立即返回终态。",
         "icon": "⏳",
         "category": "runtime"
       },
       {
         "name": "process_tools_communicate",
-        "description": "与进程交互：写 stdin / 增量读 stdout / 中断 / 强杀进程树。",
+        "description": "与托管进程交互。action 四选一：write_stdin=写标准输入（应答提示/送代码）；read_stdout=读输出缓冲（增量续读）；send_sigint=发送中断（Windows 送 CTRL_BREAK，对 shell 包装的命令常无效，以返回里的「实测」行为准；要确定终止用 send_sigkill）；send_sigkill=强杀进程及子孙。",
         "icon": "🔌",
         "category": "runtime"
       },
       {
         "name": "process_tools_notice",
-        "description": "注册进程完成/周期通知（仅会话空闲/你停手时才投递）；cancel=True 取消注册并撤回待发通知。",
+        "description": "注册后台进程的完成/周期通知（进程结束推送状态并唤醒处理）；cancel=True 取消注册并撤回尚未投出的通知。\n⚠️ 通知只在会话空闲（你停止调用工具、回合结束）时投出：连续调工具期间挂起不出现、停手后补发。\n仅运行中进程可注册，已结束→报错并引导 process_tools_check。",
         "icon": "🔔",
         "category": "runtime"
       }

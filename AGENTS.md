@@ -7,8 +7,9 @@ QwenPaw增强多进程工具。注册 6 个 Agent 工具，提供托管后台进
 
 | 文件 | 用途 |
 |------|------|
-| `plugin.py` | 插件入口，注册 6 个工具 + HTTP 端点 + 启动清理（30 天龄 + 死会话数据）/退出杀进程钩子 |
-| `utils.py` | 公共函数：ToolChunk 封装、contextvar 会话定位、parse_int/env/argv/ids、encoding 解析（auto/显式 codec）、Python UTF-8 补丁的 PS 前缀、乱码提示（仅 Windows）、shell 枚举解析（auto/pwsh/bash/cmd）、PowerShell 调用运算符补丁（`ps_quote_call_fix`）、日志尾读 |
+| `plugin.py` | SDK 插件入口（qwenpaw 2.3.0+）：ToolSpec 注册 6 工具 + ToolContext 注入 + HTTP 端点/启动清理/退出杀进程钩子（后三者仍走 `context._api`） |
+| `schemas.py` | 6 工具 LLM 可见契约的唯一正式来源（description + input_schema，含 additionalProperties=False）；docstring 只是注释 |
+| `utils.py` | 公共函数：SDK ToolResult 封装、SDK ToolContext 注入 `_CALL_CTX` + 会话定位（user_id 仍走内核）、parse_int/env/argv/ids、encoding 解析（auto/显式 codec）、Python UTF-8 补丁的 PS 前缀、乱码提示（仅 Windows）、shell 枚举解析、PowerShell 调用运算符补丁、日志尾读 |
 | `sanitizer.py` | 输出净化：ANSI 剥离、CRLF 归一、`\r` 覆写折叠、增量解码（codec 可配，默认 utf-8） |
 | `manager.py` | ProcessManager 注册表 + ManagedProcess 内核（环形缓冲/守护等待/杀树）+ 子进程 env 构造（PYTHONUTF8 注入） |
 | `notifier.py` | 通知系统：注册制、完成幂等、周期任务、气泡+唤醒双投递 |
@@ -20,9 +21,9 @@ QwenPaw增强多进程工具。注册 6 个 Agent 工具，提供托管后台进
 | `tools/wait.py` | process_tools_wait（单/批 all 等待，超时不杀） |
 | `tools/communicate.py` | process_tools_communicate（write_stdin / read_stdout / send_sigint / send_sigkill） |
 | `tools/notice.py` | process_tools_notice（完成/周期通知注册 + cancel 取消/撤回） |
-| `show_tool_schema.py` | 工具 schema 展示/导出脚本（生成 tools_schema.json） |
-| `docs/` | 深度调研归档（框架 execute_shell_command 调查报告） |
-| `tests/` | 267 个 pytest 用例（262 passed + 5 platform-skip，qwenpaw 环境运行） |
+| `show_tool_schema.py` | tools_schema.json 快照导出 + `--check` 漂移校验（源为 schemas.py） |
+| `docs/` | 深度调研归档（框架 execute_shell_command 调查报告 + 改进方案-SDK迁移与进程生命周期） |
+| `tests/` | 281 个 pytest 用例（276 passed + 5 platform-skip，qwenpaw 环境运行） |
 
 ## 6 个工具清单
 

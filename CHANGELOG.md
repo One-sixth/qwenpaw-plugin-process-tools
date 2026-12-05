@@ -1,5 +1,60 @@
 # Changelog
 
+## [Unreleased]
+
+### Added（v0.8.0 前置，2026-12-05）
+- **exec 前台超时自动转后台**：`background=False` 的 `exec` 超时不再杀进程，改为返回 success 文案「已转入后台继续运行」（含 #N/pid/status/日志/后续操作提示），进程留在后台。`schemas.py`/`tools_schema.json`/`plugin.json meta.tools`/docstring 文案同步为「超时不杀、转后台」。
+  ⚠️ **破坏性变更**：依赖「超时自动杀进程」的调用方需改显式 `process_tools_communicate(send_sigkill)` 或 `kill()`；不加 `timeout_action` 兼容开关（作者裁决）。
+- **Linux 杀组 P0 修复**：`ManagedProcess` spawn 时缓存 pgid（`start_new_session=True` → pgid==pid），`kill()` / `_emergency_stop()` / `signal_interrupt(group=True)` 三处改用缓存值，不再运行时 `getpgid(pid)`（主进程被 `wait()` 回收后必抛 ESRCH、旧代码静默 pass 导致孙进程残留）；`ProcessLookupError` 显式回报、`OSError` 仍 `proc.kill()` 兜底。`communicate(send_sigkill)` 非 running 短路按裁决保留；P1 `/proc` 扫描与 cgroup 不做（setsid 逃逸允许它）。
+
+
+SDK 注册面迁移（换皮不换骨）：6 工具改走 `PluginContext.register_tool(ToolSpec)`，
+内部 manager/notifier/tools 实现零改动。
+
+### Changed
+- `plugin.json` 加 `sdk: {version: "1.0.0", capabilities: ["tools"]}`；
+  `qwenpaw_version` 放宽为 `2.3.0 ~ 2.99.0`。
+- `plugin.py` 改 SDK 入口：ToolSpec + 固化 schema + `_wrap` 注入 SDK
+  ToolContext（`utils._CALL_CTX`），结果工厂由 agentscope ToolChunk 改
+  `qwenpaw.plugins.tools.ToolResult`。HTTP router / 启动清理仍走
+  `context._api`；退出清理按作者 2026-12-05 拍板迁到 `api.effect`
+  （消除 `register_shutdown_hook` 的 DeprecationWarning）。
+  ⚠️ **语义变更**：effect teardown 在应用退出**与插件卸载/热重载**时都会
+  执行，都会在那一刻杀掉在跑的托管进程；安装务必走 detach，避免当前
+  工具调用被连坐。
+- 弃用 API 全仓核对：只有 `register_shutdown_hook`（已迁离）和
+  `register_uninstall_hook`（本插件未用）两个；startup hook / HTTP
+  router / register_tool 均未弃用。
+### Fixed（子 agent 对抗复审）
+- **新 `.cnt` 回收原本是死代码**：旧 startup hook priority=90 早于宿主 `sdk:activate`(100)，执行时 `storage` 尚未注入，`cleanup_stale_storage_counters()` 被 `storage is None` 短路。已挪进 `_activate()`（storage 注入之后）执行。
+- **空 workspaces 误删**：扫不到工作区时 live 集合为空，差集会把所有 `.cnt`/旧日志当死会话删除；新旧两个 cleanup 均改为 fail-closed（`workspaces` 为空直接返回）。
+- `_alloc_id` 改为无条件与日志最大编号取 max，防止计数器被清/回退后 #N 复用导致日志混排。
+- `meta.tools` 描述同步为 `schemas.py` 的正式描述，`show_tool_schema.py --check` 一并校验该层漂移。
+- 截断提示测试改用独立常量（原期望值由被测表达式反推，属自证测试）；补 CRLF / 无尾换行的行数用例、ToolContext 注入用例、`api.effect` 卸载杀进程用例。
+- `get_log_text()` 统一按**字符**口径裁头尾与统计省略量（旧版字节数判断 + 字符读取，大中文日志会 head/tail 重叠、omitted 为负）；补大中文日志回归用例。
+- 清掉不可达的重复 `return "utf-8"` 与过期 ToolChunk 文档串（运行期已无 ToolChunk 依赖）。crc32 token 碰撞风险按作者裁决不动。
+
+
+
+
+
+
+- 新增 `schemas.py` 作为工具 schema 唯一正式来源；`show_tool_schema.py`
+  改为快照导出 + `--check` 漂移校验；`tools_schema.json` 重生成。
+- 进程序号（仅此一类轻量状态）迁到 PluginStorage：每会话一个
+  `counters/<session_token>.cnt`（纯 ASCII 数字，原子写）；旧 `.cnt` 文件
+  继续双写兼容，日志/日志清理/目录扫描仍走原路径。无 SDK 上下文时
+  自动回落旧路径。
+- 启动清理新增 `cleanup_stale_storage_counters()`：与旧路径同一套判活（chats.json 条目 ∧ 真实会话文件 + 600s 宽限期）清理 PluginStorage 里的 `counters/*.cnt`；任一工作区 chats.json 不可读则整体跳过，绝不误删。补 2 条测试（活会话保留 / 不可读跳过）。
+
+
+- exec 前台超长输出提示补续读锚点：`（输出超出 N 字符，超出部分截断；如需更多可从完整日志第 X 行开始读取，共 Y 行。完整日志路径：Z）`。X = 被截断的那一行（含半行，从 1 计），Y 按真实日志文件流式统计——不用 `get_log_text()` 的省略版，避免大日志中间省略标记导致行数失真。
+
+### Added
+- `tests/test_sdk_migration.py`：TestHost load→6 工具注册→call_tool→
+  额外键 `ToolInputError`；序号按会话独立写、重启续号、旧 `.cnt` 回退。
+
+
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 ## [0.7.2] - 2026-11-21

@@ -337,3 +337,19 @@ def test_resolve_shell_cmd_not_hijacked_by_pwsh():
     assert name == "cmd"
     assert "pwsh" not in " ".join(argv).lower()
     assert "powershell" not in " ".join(argv).lower()
+
+
+def test_count_log_lines_variants(tmp_dir):
+    """截断提示的总行数统计：CRLF / 末行无换行 / 空文件。"""
+    from utils import count_log_lines
+
+    cases = {
+        "crlf.log": (b"a\r\nb\r\n", 2),
+        "no_final_newline.log": (b"a\nb", 2),
+        "empty.log": (b"", 0),
+    }
+    for name, (data, expected) in cases.items():
+        path = os.path.join(tmp_dir, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        assert count_log_lines(path) == expected

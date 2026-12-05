@@ -1,19 +1,33 @@
 # -*- coding: utf-8 -*-
-"""Process Tools 插件入口。
+"""Process Tools 插件入口（SDK 形态，qwenpaw 2.3.0+）。
 
-注册 6 个托管多进程工具到 QwenPaw Agent 工具箱。
+以 ToolSpec 注册 6 个工具到 QwenPaw（换皮不换骨：manager/notifier/tools
+内部实现零改动）。SDK 公共面没有 HTTP router / 生命周期 hook 的对应物，
+这两项继续走 ``context._api``（旧 PluginApi，宿主兼容保留）。
 
-0.2.0 起附前端伴生组件：HTTP 轻量端点（session-fp 指纹）+ 浏览器轮询
-脚本（frontend/index.js），解决唤醒/后台任务落盘后 WebUI 不刷新的问题。
+- schema 唯一来源：``schemas.py`` 固化的 description + input_schema
+  （含 additionalProperties=False）；docstring 只是代码注释。
+- handler 适配：SDK 以 ``(ToolContext, arguments dict)`` 调用——``_wrap``
+  解包回原签名 kwargs，并把 SDK ToolContext 注入 ``utils._CALL_CTX``，
+  ``get_current_context()`` 优先读它（user_id 公共面缺口仍从内核补齐）。
+- 退出清理：改用 ``api.effect`` / runtime ledger（作者 2026-12-05 拍板）。
+  ⚠️ 语义变更：teardown 在**应用退出**与**插件卸载/热重载**时都会执行，
+  都会在那一刻杀掉仍在跑的托管进程；安装请走 detach 以免当前工具被连坐。
+- 启动清理：旧 startup hook；激活时把 ``context.storage`` 注入 manager，
+  仅用于「进程序号」这类轻量状态（每会话一个 .cnt 文件）。
 """
 
 import asyncio
+import inspect
 import logging
 import sys
 
-from qwenpaw.plugins.api import PluginApi
+from qwenpaw.plugins import PluginContext
+from qwenpaw.plugins.tools import ToolSpec
 
 from .manager import get_manager
+from .schemas import _TOOL_SCHEMAS
+from .utils import _CALL_CTX
 from .web_api import create_router
 from .tools.exec import process_tools_exec
 from .tools.check import process_tools_check
@@ -24,16 +38,44 @@ from .tools.notice import process_tools_notice
 
 logger = logging.getLogger(__name__)
 
+# (name, handler, icon, tool_type, target_param)
+_TOOLS = (
+    ("process_tools_exec", process_tools_exec, "🚀", "shell", "command"),
+    ("process_tools_list", process_tools_list, "📋", "shell", ""),
+    ("process_tools_check", process_tools_check, "🔍", "shell", ""),
+    ("process_tools_wait", process_tools_wait, "⏳", "shell", ""),
+    ("process_tools_communicate", process_tools_communicate, "🔌", "shell", ""),
+    ("process_tools_notice", process_tools_notice, "🔔", "shell", ""),
+)
+
+
+def _wrap(handler):
+    """SDK handler 适配：arguments dict → 原签名 kwargs 解包。
+
+    同时把 SDK ToolContext set 进 request-local contextvar（finally reset），
+    使 ``get_current_context()`` 的 agent_id/session_id 走公共面；
+    user_id 仍从内核 contextvar 补齐（ToolContext 无 user_id 字段）。
+    """
+
+    async def invoke(context, arguments):
+        token = _CALL_CTX.set(context)
+        try:
+            result = handler(**dict(arguments))
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        finally:
+            _CALL_CTX.reset(token)
+
+    return invoke
+
 
 class ProcessToolsPlugin:
-    """Process Tools 插件主类。"""
+    """Process Tools 插件主类（SDK Plugin Protocol）。"""
 
-    def register(self, api: PluginApi) -> None:
-        logger.info("注册 Process Tools 插件（6 个工具）...")
+    def register(self, context: PluginContext) -> None:
+        logger.info("注册 Process Tools 插件（6 个工具，SDK 形态）...")
 
-        # Windows 上 asyncio 子进程依赖 ProactorEventLoop；若宿主跑在
-        # Selector 循环上，create_subprocess_shell 会直接 NotImplementedError，
-        # 这里只做提示，真正失败会体现在工具返回里。
         if sys.platform == "win32":
             try:
                 loop_policy = asyncio.get_event_loop_policy()
@@ -47,90 +89,49 @@ class ProcessToolsPlugin:
             except Exception:  # noqa: BLE001
                 pass
 
-        # ── 执行 ──
-        api.register_tool(
-            tool_name="process_tools_exec",
-            tool_func=process_tools_exec,
-            description="启动托管 shell 进程（前台等待/后台运行），输出落净化日志。",
-            icon="🚀",
-            tool_type="shell",
-            target_param="command",
-            enabled=True,
-        )
+        api = context._api  # SDK 无 router / 生命周期 hook 的公共对应物
 
-        # ── 查询 ──
-        api.register_tool(
-            tool_name="process_tools_list",
-            tool_func=process_tools_list,
-            description="列出当前会话的全部托管进程（编号/状态/时长/命令）。",
-            icon="📋",
-            tool_type="shell",
-            target_param="",
-            enabled=True,
-        )
-        api.register_tool(
-            tool_name="process_tools_check",
-            tool_func=process_tools_check,
-            description="查看进程状态、退出码、运行时长与输出日志尾部。",
-            icon="🔍",
-            tool_type="shell",
-            target_param="",
-            enabled=True,
-        )
-        api.register_tool(
-            tool_name="process_tools_wait",
-            tool_func=process_tools_wait,
-            description="前台主动等待一个或一批后台进程结束（all 语义，超时不杀进程）。",
-            icon="⏳",
-            tool_type="shell",
-            target_param="",
-            enabled=True,
-        )
+        for name, handler, icon, tool_type, target_param in _TOOLS:
+            spec = _TOOL_SCHEMAS[name]
+            context.register_tool(ToolSpec(
+                name=name,
+                description=spec["description"],
+                input_schema=spec["input_schema"],
+                handler=_wrap(handler),
+                enabled=True,
+                tool_type=tool_type,
+                target_param=target_param,
+                icon=icon,
+            ))
 
-        # ── 交互 ──
-        api.register_tool(
-            tool_name="process_tools_communicate",
-            tool_func=process_tools_communicate,
-            description="与进程交互：写 stdin / 增量读 stdout / 中断 / 强杀进程树。",
-            icon="🔌",
-            tool_type="shell",
-            target_param="",
-            enabled=True,
-        )
-        api.register_tool(
-            tool_name="process_tools_notice",
-            tool_func=process_tools_notice,
-            description=(
-                "注册进程完成/周期通知（仅会话空闲/你停手时才投递）；"
-                "cancel=True 取消注册并撤回待发通知。"
-            ),
-            icon="🔔",
-            tool_type="shell",
-            target_param="",
-            enabled=True,
-        )
-
-        # ── HTTP：会话指纹端点（前端自动刷新伴生，见 web_api.py）
-        #    + IM 信使端点（非 console 频道通知唤醒，messenger.py 并入
-        #    同一 router——内核约束插件 HTTP prefix 插件级唯一）──
         api.register_http_router(
             create_router(), prefix="/process-tools", tags=["process-tools"],
         )
-
-        # ── 启动钩子：清理过期日志 ──
         api.register_startup_hook(
-            "process_tools_cleanup",
-            self._startup_cleanup,
-            priority=90,
+            "process_tools_cleanup", self._startup_cleanup, priority=90,
         )
-        # ── 退出钩子：终止全部托管进程（绝不留孤儿）──
-        api.register_shutdown_hook(
-            "process_tools_shutdown",
-            self._shutdown_all,
-            priority=110,
-        )
+        # 作者拍板迁到 hosted teardown：消除 register_shutdown_hook 的
+        # DeprecationWarning。⚠️ 语义变更：effect teardown 在应用退出与
+        # 插件卸载/热重载时都会执行（lifecycle._runtime_entries_for_mode），
+        # 都会在那一刻杀掉在跑的托管进程；安装务必走 detach，避免当前工具
+        # 调用被连坐。teardown 必须幂等（_shutdown_all 已满足）。
+        api.effect("process_tools_shutdown", None, self._shutdown_all)
 
+        context.on_activate(self._activate)
         logger.info("✓ Process Tools 插件注册完成（6 个工具）")
+
+    def _activate(self, context: PluginContext) -> None:
+        """激活：注入插件级 storage（轻量状态），资源创建只在 on_activate。
+
+        ⚠️ 新 .cnt 的死会话回收必须在这里做：旧 startup hook priority=90
+        早于宿主的 sdk:activate(100)，那时 storage 还没注入，调用会直接
+        被 `storage is None` 短路（假绿）。
+        """
+        get_manager().storage = context.storage
+        try:
+            get_manager().cleanup_stale_storage_counters()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("process-tools storage 计数器清理出错: %s", e)
 
     def _startup_cleanup(self) -> None:
         """启动清理：30 天龄日志/计数器 + 死会话（索引或文件已没）数据即除。"""

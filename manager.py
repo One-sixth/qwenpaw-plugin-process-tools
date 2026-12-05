@@ -164,6 +164,11 @@ class ManagedProcess:
         self.exit_code: Optional[int] = None
 
         self._proc: Optional[asyncio.subprocess.Process] = None
+        # POSIX spawn 后缓存 pgid（start_new_session=True → pgid == pid）。
+        # 必须在 __init__ 初始化：Windows 上永不赋值、单测构造后 mock 直接
+        # 调 kill 也不能 AttributeError；主进程被 wait() 回收后 getpgid(pid)
+        # 必抛 ESRCH，只能靠这个缓存值杀组（底稿 §4.1 实验 B2）。
+        self._pgid: Optional[int] = None
         self._sanitizer = Sanitizer(self.encoding)
         self._log_handle = None
         self._log_lost = False  # 日志盘写失败后置 True（降级丢段）
@@ -227,6 +232,8 @@ class ManagedProcess:
         except Exception:
             self._close_log()
             raise
+        if os.name == "posix" and self._proc is not None:
+            self._pgid = self._proc.pid  # start_new_session=True → pgid == pid
         self._exit_future = asyncio.get_running_loop().create_future()
         self._reader_task = asyncio.create_task(self._read_loop())
         self._monitor_task = asyncio.create_task(self._monitor())
@@ -315,9 +322,11 @@ class ManagedProcess:
             if os.name == "posix":
                 import signal
 
+                # 与 kill() 同源：用缓存 pgid，主进程回收后仍可杀组（B2）。
+                pgid = self._pgid if self._pgid is not None else self._proc.pid
                 try:
-                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
-                except Exception:  # noqa: BLE001
+                    os.killpg(pgid, signal.SIGKILL)
+                except Exception:  # noqa: BLE001 — 组没了/无权限都要兜底
                     pass
             self._proc.kill()  # Windows：TerminateProcess（POSIX 兜底）
         except Exception:  # noqa: BLE001
@@ -383,8 +392,11 @@ class ManagedProcess:
                 import signal
 
                 if group:
-                    os.killpg(os.getpgid(pid), signal.SIGINT)
-                    return f"已向进程组 {pid} 发送 SIGINT（整组中断）"
+                    # 缓存 pgid：主进程被 wait() 回收后 getpgid(pid) 会 ESRCH，
+                    # 用 spawn 时锁定的值仍可中断整组（与 kill() 同源）。
+                    pgid = self._pgid if self._pgid is not None else pid
+                    os.killpg(pgid, signal.SIGINT)
+                    return f"已向进程组 {pgid} 发送 SIGINT（整组中断）"
                 os.kill(pid, signal.SIGINT)
                 return f"已向主进程 {pid} 发送 SIGINT"
             else:
@@ -410,14 +422,21 @@ class ManagedProcess:
             if os.name == "posix":
                 import signal
 
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                    note = f"已 SIGKILL 进程组 {pid}"
-                except ProcessLookupError:
-                    pass
-                except Exception:  # noqa: BLE001
+                # 用 spawn 时缓存的 pgid，不再运行时 getpgid(pid)：主进程被
+                # wait() 回收后 getpgid 必抛 ESRCH（底稿 §4.1 实验 B2），
+                # 一个后代都杀不掉。_pgid 缺失时也 proc.kill() 兜底。
+                if self._pgid is None:
                     self._proc.kill()
-                    note = f"killpg 失败，已 SIGKILL 主进程 {pid}"
+                    note = f"无缓存 pgid，已 SIGKILL 主进程 {pid}"
+                else:
+                    try:
+                        os.killpg(self._pgid, signal.SIGKILL)
+                        note = f"已 SIGKILL 进程组 {self._pgid}"
+                    except ProcessLookupError:
+                        note = f"进程组 {self._pgid} 已不存在"
+                    except Exception:  # noqa: BLE001 — EPERM 等仍兜底
+                        self._proc.kill()
+                        note = f"killpg 失败，已 SIGKILL 主进程 {pid}"
             else:
                 try:
                     await asyncio.to_thread(_taskkill_tree, pid)
@@ -486,19 +505,23 @@ class ManagedProcess:
         """读净化日志尾部若干行 + 日志字节大小。"""
         return read_log_tail(self.log_path, tail_lines)
 
-    def get_log_text(self, max_bytes: int = 262144) -> str:
-        """读取净化日志全文（超大时保留头部与尾部，中间标注省略）。"""
+    def get_log_text(self, max_chars: int = 262144) -> str:
+        """读取净化日志全文（超大时按**字符**保留头尾，标注省略字符数）。
+
+        旧版用 os.path.getsize（字节）判断、又按字符读取，中文 UTF-8
+        一个字占 3 字节时 head/tail 会重叠、omitted 可能为负。统一为
+        字符口径，不再混用字节。
+        """
         if not os.path.isfile(self.log_path):
             return ""
-        size = os.path.getsize(self.log_path)
         with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
-            if size <= max_bytes:
-                return f.read()
-            head = f.read(max_bytes // 2)
-            f.seek(size - max_bytes // 2)
-            tail = f.read()
-        omitted = size - len(head) - len(tail)
-        return f"{head}\n<<中间省略 {omitted} 字节>>\n{tail}"
+            text = f.read()
+        if len(text) <= max_chars:
+            return text
+        half = max_chars // 2
+        head, tail = text[:half], text[len(text) - half:]
+        omitted = len(text) - len(head) - len(tail)
+        return f"{head}\n<<中间省略 {omitted} 字符>>\n{tail}"
 
     # ── 状态摘要 ──
 
@@ -555,6 +578,10 @@ class ProcessManager:
     def __init__(self) -> None:
         self._sessions: Dict[Tuple[str, str, str], Dict[int, ManagedProcess]] = {}
         self._counters: Dict[Tuple[str, str, str], int] = {}
+        # 插件级 PluginStorage（on_activate 注入）；仅存轻量状态——
+        # 每会话一个 counters/<session_token>.cnt，内容是纯 ASCII 数字。
+        # None 时（单测/直调/钩子）继续使用旧 .cnt 文件，行为完全不变。
+        self.storage = None
 
     # ── 编号与注册 ──
 
@@ -567,6 +594,34 @@ class ProcessManager:
             get_data_dir(), "counters", f"{self._session_token(key)}.cnt",
         )
 
+    def _storage_counter_name(self, key: Tuple[str, str, str]) -> str:
+        """轻量状态文件名：每会话独立一个 .cnt，绝不写别人的文件。"""
+        return f"counters/{self._session_token(key)}.cnt"
+
+    def _read_storage_counter(self, key: Tuple[str, str, str]) -> int:
+        """从 PluginStorage 读本会话编号（无注入/无文件/坏数据一律 0）。"""
+        if self.storage is None:
+            return 0
+        try:
+            raw = self.storage.read_bytes(self._storage_counter_name(key))
+            return int(raw.decode("ascii").strip() or 0)
+        except FileNotFoundError:
+            return 0
+        except Exception as e:  # noqa: BLE001
+            logger.debug("process-tools storage 编号读取失败: %s", e)
+            return 0
+
+    def _write_storage_counter(self, key: Tuple[str, str, str], n: int) -> None:
+        """纯 ASCII 数字写入本会话文件；失败只降级，不阻塞 exec。"""
+        if self.storage is None:
+            return
+        try:
+            self.storage.write_bytes(
+                self._storage_counter_name(key), str(n).encode("ascii"),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug("process-tools storage 编号落盘失败: %s", e)
+
     def _alloc_id(self, key: Tuple[str, str, str]) -> int:
         """单调编号 + 落盘续号。
 
@@ -575,19 +630,24 @@ class ProcessManager:
         「编号 #N 单调分配」跨重启成立；磁盘读写失败静默降级为纯内存
         计数——附属功能绝不阻塞 exec 主流程。
 
-        计数文件缺失时以 ``logs/`` 里本会话 token 的最大既有编号兜底
-        （0.2.1 首装盲区：计数器开始记录前，历史日志已占用的号段）。
+        新增：优先使用 PluginStorage 的每会话 .cnt（纯数字），旧 .cnt
+        继续双写兼容，保证插件回退/降级后编号仍不复用。计数文件缺失时
+        以 ``logs/`` 里本会话 token 的最大既有编号兜底（0.2.1 首装盲区）。
         """
         n = self._counters.get(key, 0) + 1
+        n = max(n, self._read_storage_counter(key) + 1)
         path = self._counter_path(key)
         try:
             with open(path, "r", encoding="utf-8") as f:
                 disk_n = int(f.read().strip() or 0)
-            if disk_n >= n:
-                n = disk_n + 1
+            n = max(n, disk_n + 1)
         except (OSError, ValueError):
-            n = max(n, self._max_logged_num(key) + 1)
+            pass
+        # 无条件与真实日志最大号取 max：计数器被清掉/回退到旧值时，
+        # 仍能防止 #N 复用导致 append 混排（旧版只在读文件失败时才扫）
+        n = max(n, self._max_logged_num(key) + 1)
         self._counters[key] = n
+        self._write_storage_counter(key, n)
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = path + ".tmp"
@@ -760,10 +820,56 @@ class ProcessManager:
         if removed:
             logger.info("process-tools 清理旧日志/计数器 %d 个", removed)
         return removed
-
     # ── 死会话数据清理 ────────────────────────────────────
 
     STALE_GRACE_SECONDS = 600.0
+    def cleanup_stale_storage_counters(
+        self,
+        workspaces: Optional[List[str]] = None,
+        grace: float = STALE_GRACE_SECONDS,
+    ) -> int:
+        """清理 PluginStorage 里死会话的编号纸条（startup hook 调用）。
+
+        与 cleanup_stale_sessions 同一套判活：chats.json 条目 ∧ 真实会话
+        文件，token 取 sanitize_session_token(agent|user|session)。只扫
+        storage 根下的 counters/*.cnt；任一工作区 chats.json 不可读就
+        整体跳过——读不到依据时绝不误删。
+        """
+        if self.storage is None:
+            return 0
+        root = getattr(self.storage, "_root", None)
+        if root is None:
+            return 0
+        counters_dir = os.path.join(str(root), "counters")
+        if not os.path.isdir(counters_dir):
+            return 0
+        if workspaces is None:
+            workspaces = self._scan_workspaces()
+        # 证据不可得时绝不删：workspaces 根不存在/为空 → live 集合会为空，
+        # 后续差集会把所有 .cnt 当成死会话清掉（误删活会话编号）。
+        if not workspaces:
+            return 0
+
+        live: Set[str] = set()
+        for ws in workspaces:
+            try:
+                with open(os.path.join(ws, "chats.json"), encoding="utf-8") as f:
+                    chats = json.load(f).get("chats", [])
+            except (OSError, ValueError, AttributeError):
+                logger.debug("storage 计数器清理跳过（chats.json 不可读）: %s", ws)
+                return 0
+            live |= self._live_tokens(ws, chats)
+
+        removed = self._sweep_dead_files(
+            counters_dir, live,
+            lambda n: n[:-4] if n.endswith(".cnt") else None,
+            time.time(), grace,
+        )
+        if removed:
+            logger.info("process-tools storage 死会话计数器清理：%d 个", removed)
+        return removed
+
+
 
     def cleanup_stale_sessions(
         self,
@@ -783,6 +889,9 @@ class ProcessManager:
         """
         if workspaces is None:
             workspaces = self._scan_workspaces()
+        if not workspaces:
+            # 同 storage 版：扫不到工作区即没有判活依据，绝不按空 live 差集删除
+            return 0, 0
         now = time.time()
         removed_cnt = removed_log = 0
         for ws in workspaces:

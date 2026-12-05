@@ -6,7 +6,7 @@ import sys
 
 
 def chunk_text(chunk) -> str:
-    """从 ToolChunk 提取纯文本。"""
+    """从 ToolResult / 旧 ToolChunk 提取纯文本。"""
     parts = []
     for block in chunk.content or []:
         if isinstance(block, dict):
@@ -17,6 +17,10 @@ def chunk_text(chunk) -> str:
 
 
 def is_error(chunk) -> bool:
+    """兼容 SDK ToolResult（is_error）与旧 agentscope ToolChunk（state）。"""
+    flag = getattr(chunk, "is_error", None)
+    if flag is not None:
+        return bool(flag)
     import agentscope.message as m
 
     return chunk.state == m.ToolResultState.ERROR

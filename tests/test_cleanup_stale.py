@@ -9,6 +9,7 @@ token 解析边界、多工作区扫描。夹具全部走注入 workspaces 参�
 import json
 import os
 import time
+from types import SimpleNamespace
 
 from manager import get_manager
 from utils import sanitize_session_token, session_file_candidates
@@ -205,3 +206,50 @@ def test_session_file_candidates_shape():
     # 非法 channel 不产生穿越路径
     bad = session_file_candidates("/S", "s", "u", "..")
     assert all(os.path.dirname(p) == "/S" for p in bad)
+
+def test_storage_counter_cleanup_uses_same_liveness(tmp_dir):
+    """新 PluginStorage 的 .cnt 也按同一套会话生死判据清理。"""
+    ws = _mk_ws(tmp_dir, "wsA", chats=[_chat("live")])
+    _touch_session(ws, "live")
+    live_token = sanitize_session_token(f"{AGENT}|user1|live")
+    dead_token = sanitize_session_token(f"{AGENT}|user1|dead")
+
+    storage_root = os.path.join(tmp_dir, "plugin-data")
+    counters = os.path.join(storage_root, "counters")
+    os.makedirs(counters, exist_ok=True)
+    for token in (live_token, dead_token):
+        path = os.path.join(counters, f"{token}.cnt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("1")
+        past = time.time() - 3600.0
+        os.utime(path, (past, past))
+
+    mgr = get_manager()
+    mgr.storage = SimpleNamespace(_root=storage_root)
+    try:
+        assert mgr.cleanup_stale_storage_counters([ws]) == 1
+        assert os.path.exists(os.path.join(counters, f"{live_token}.cnt"))
+        assert not os.path.exists(os.path.join(counters, f"{dead_token}.cnt"))
+    finally:
+        mgr.storage = None
+
+
+def test_storage_counter_cleanup_skips_unreadable_chats(tmp_dir):
+    """chats.json 不可读时整体跳过，绝不误删任何 .cnt。"""
+    ws = _mk_ws(tmp_dir, "wsA", corrupt=True)
+    storage_root = os.path.join(tmp_dir, "plugin-data")
+    counters = os.path.join(storage_root, "counters")
+    os.makedirs(counters, exist_ok=True)
+    path = os.path.join(counters, "dead.cnt")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("1")
+    past = time.time() - 3600.0
+    os.utime(path, (past, past))
+
+    mgr = get_manager()
+    mgr.storage = SimpleNamespace(_root=storage_root)
+    try:
+        assert mgr.cleanup_stale_storage_counters([ws]) == 0
+        assert os.path.exists(path)
+    finally:
+        mgr.storage = None

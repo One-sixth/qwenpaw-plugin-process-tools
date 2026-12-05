@@ -36,37 +36,74 @@ def test_exec_foreground_empty_output():
     assert "（无输出）" in text
     assert "以下为" not in text
 
+def test_exec_foreground_truncated_hint_has_line_anchor():
+    """期望值用独立常量，不用被测表达式自证。
 
-def test_exec_foreground_timeout_kills():
-    chunk = run(
-        process_tools_exec(
+    3 行各 20 字符 + 2 个换行：前 50 字符覆盖 2 整行 + 第 3 行前 8 字符，
+    所以续读起点固定为第 3 行、总行数固定为 3。
+    """
+    chunk = run(process_tools_exec(
+        py_cmd("print('a'*20); print('b'*20); print('c'*20)"),
+        max_output_chars=50,
+        timeout=60,
+    ))
+    assert not is_error(chunk)
+    text = chunk_text(chunk)
+
+    mp = get_manager().get(1)
+    assert mp is not None
+
+    assert "输出超出 50 字符，超出部分截断" in text
+    assert "第 3 行开始读取" in text      # 独立常量，不从 shown 反推
+    assert "共 3 行" in text              # 独立常量，不重跑 count_log_lines
+    assert f"完整日志路径：{mp.log_path}" in text
+    assert text.index("————以下为stdout/stderr输出————") < text.index("<<<TRUNCATED>>>")
+
+
+
+
+
+def test_exec_foreground_timeout_backgrounds():
+    """0.8.0：前台超时不杀进程，转入后台（success 语义）。"""
+    # 断言必须在 coro 内做——run() 的 finally 会 shutdown_all()，
+    # run() 返回后再查 status 只会看到被清理掉的 killed。
+    async def main():
+        chunk = await process_tools_exec(
             py_cmd("import time; print('slow-start'); time.sleep(300)"),
             timeout=1,
         )
-    )
-    assert is_error(chunk)
-    text = chunk_text(chunk)
-    assert "超时" in text
-    mp = get_manager().list_session()[0]
-    assert mp.status == "killed"
-    # v0.7.2：建议文案与乱码提示全部留在元信息区，输出段只放程序输出——
-    # 建议文案绝不能出现在程序输出（slow-start）之后
-    assert "background=True" in text
-    assert "————以下为输出末尾————" in text
-    assert "slow-start" in text
-    assert text.index("background=True") < text.index("————以下为输出末尾————")
-    assert text.index("完整日志") < text.index("slow-start")
+        assert not is_error(chunk)  # 破坏性变更：不再是 error
+        text = chunk_text(chunk)
+        assert "超时" in text
+        assert "留在后台" in text
+        assert "已被终止" not in text
+        mps = [p for p in get_manager().list_session() if p.status != "killed"]
+        assert mps, "超时后应有存活的后台进程（未被杀）"
+        assert not mps[-1]._killed_by_us, "超时路径绝不能主动 kill 进程"
+        # 插件文本（后续操作建议）全部在元信息区，输出段只放程序输出
+        assert "process_tools_check" in text
+        assert "————以下为输出末尾————" in text
+        assert "slow-start" in text
+        assert text.index("process_tools_check") < text.index("————以下为输出末尾————")
+        # 插件元信息（后续操作建议）必须在分隔线之前，程序输出在其后
+        assert text.index("process_tools_communicate") < text.index("————以下为输出末尾————")
+
+    run(main())
 
 
 def test_exec_foreground_timeout_empty_output():
-    """v0.7.2：超时且无输出走「（无输出）」占位，不加分隔线（与前台正常路径对齐）。"""
-    chunk = run(
-        process_tools_exec(py_cmd("import time; time.sleep(300)"), timeout=1)
-    )
-    assert is_error(chunk)
-    text = chunk_text(chunk)
-    assert "（无输出）" in text
-    assert "以下为" not in text
+    """0.8.0：超时且无输出走「（无输出）」占位，不加分隔线（success 语义）。"""
+    async def main():
+        chunk = await process_tools_exec(
+            py_cmd("import time; time.sleep(300)"), timeout=1,
+        )
+        assert not is_error(chunk)
+        text = chunk_text(chunk)
+        assert "留在后台" in text
+        assert "（无输出）" in text
+        assert "以下为" not in text
+
+    run(main())
 
 
 def test_exec_empty_command():
@@ -318,7 +355,7 @@ def test_send_completion_concurrent_double_delivers_once(monkeypatch):
 
 
 def test_exec_bad_cwd_returns_error(monkeypatch):
-    """R2 钉死：坏 cwd 必须返回错误 ToolChunk（不崩溃），
+    """R2 钉死：坏 cwd 必须返回错误 ToolResult（不崩溃），
     且带编号消耗提示（R8）。"""
     chunk = run(
         process_tools_exec(
