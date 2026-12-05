@@ -29,7 +29,8 @@
 
 console 会话（双投递）：
   1. 通知气泡：``console_push_store.append(session_id, text, sticky=True)``
-     （QwenPaw 前端 2.5s 轮询展示，用户可见）——聚合文本一条气泡；
+     （QwenPaw 前端 2.5s 轮询展示，用户可见）——短气泡三行：`[进程通知]`
+     固定前缀 + 通知首行/聚合头 + chat_id；聚合正文只走唤醒 prompt 的 text；
   2. 唤醒 agent：POST ``/console/chat/task`` 后台任务端点（内核官方
      kit；忙 409 → flusher 忙等）。**约束**：该端点按 (session_id,
      user_id, channel) 三元组**全等**匹配会话、找不到就新建——payload
@@ -359,7 +360,7 @@ class Notifier:
             )
             if status == "busy":
                 return "busy", "唤醒busy(会话忙)"
-            bubble = await self._push_bubble(session_id, text)
+            bubble = await self._push_bubble(agent_id, session_id, text)
             if status == "ok":
                 return "ok", f"{bubble} 唤醒✅"
             return "fail", f"{bubble} 唤醒❌({reason})"
@@ -373,12 +374,45 @@ class Notifier:
         return "fail", f"IM唤醒❌({reason})"
 
     @staticmethod
-    async def _push_bubble(session_id: str, text: str) -> str:
-        """投一条 console 气泡（尽力，失败不阻断）。Returns 描述。"""
+    async def _push_bubble(agent_id: str, session_id: str, text: str) -> str:
+        """投一条 console 气泡（尽力，失败不阻断）。Returns 描述。
+
+        气泡格式（2026-12-05，事件驱动刷新改造）：三行——
+        ``[进程通知]`` 固定前缀 + 通知首行(单条)或聚合头(多条) +
+        ``chat_id=<真 chat UUID>``。固定前缀让前端能区分本插件气泡与其他
+        程序的通知，命令/日志/输出末尾只走唤醒 prompt 的 text，不进 UI 气泡。
+        chat_id 用宿主 resolver 从 session_id 反查（agent-tools 同款）。
+
+        ⚠️ 反查失败（无匹配 / 异常）**不降级用 session_id**（那会静默错
+        数据）：气泡 chat_id 写 ``unknown`` + WARNING 留痕待查；前端解析到
+        unknown 与页面 UUID 对不上会自然略过，绝不误刷。
+        """
+        chat_id = "unknown"
+        try:
+            from qwenpaw.config.utils import load_config
+            from qwenpaw.app.chats.resolver import find_chat_matches
+
+            matches = await find_chat_matches(load_config(), session_id, agent_id)
+            for m in matches:
+                if getattr(getattr(m, "chat", None), "id", None):
+                    chat_id = str(m.chat.id)
+                    break
+            else:
+                logger.warning(
+                    "气泡 chat_id 反查无匹配：session=%s agent=%s（气泡写 unknown，待查）",
+                    session_id[:40], agent_id,
+                )
+        except Exception as e:  # noqa: BLE001  反查异常不阻断气泡
+            logger.warning(
+                "气泡 chat_id 反查异常：%s（session=%s，气泡写 unknown，待查）",
+                type(e).__name__, session_id[:40], exc_info=True,
+            )
         try:
             from qwenpaw.app.console_push_store import append as push_append
 
-            await push_append(session_id, text, sticky=True)
+            first_line = (text or "").split("\n", 1)[0] or "进程通知"
+            bubble_text = f"[进程通知]\n{first_line}\nchat_id={chat_id}"
+            await push_append(session_id, bubble_text, sticky=True)
             return "气泡✅"
         except Exception as e:  # noqa: BLE001
             logger.debug("process-tools 通知气泡投递失败: %s", e)

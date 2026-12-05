@@ -12,10 +12,12 @@
 """
 
 import asyncio
+import os
 
 import pytest
 
 import notifier as notifier_mod
+from manager import ManagedProcess
 from notifier import Notifier, PendingNotice
 
 WINDOW = 0.01  # 聚合窗口压缩到毫秒级
@@ -128,6 +130,17 @@ def test_console_bubble_only_on_final_delivery(monkeypatch):
             return "busy", "会话忙"
         return "ok", ""
 
+    # 显式让 resolver 返回空：unknown 路径确定可复现，不靠虚构 session 碰运气
+    async def fake_find_empty(cfg, session_id, agent_id):
+        return []
+
+    import sys
+
+    resolver_mod = sys.modules.get("qwenpaw.app.chats.resolver")
+    if resolver_mod is None:
+        import qwenpaw.app.chats.resolver as resolver_mod
+    monkeypatch.setattr(resolver_mod, "find_chat_matches", fake_find_empty)
+
     monkeypatch.setattr(cps, "append", fake_push)
     monkeypatch.setattr(Notifier, "_wake_once", busy_then_ok)
 
@@ -146,7 +159,66 @@ def test_console_bubble_only_on_final_delivery(monkeypatch):
 
     run(main())
     assert len(pushed) == 1, "只有最终成功那次发气泡"
-    assert "通知A" in pushed[0] and "通知B" in pushed[0]
+    # 2026-12-05 气泡格式：[进程通知] 前缀 + 聚合头 + chat_id 行；
+    # 聚合正文（含通知B）只走唤醒 prompt，不进 UI 气泡。
+    lines = pushed[0].split("\n")
+    assert lines[0] == "[进程通知]", "首行是固定前缀，区分其他程序的通知"
+    # 聚合文本首行是 _join_notice_text 的聚合头（单条通知时才是 [进程 #N...]）
+    assert lines[1].startswith("【进程通知聚合"), "第二行是聚合头"
+    # 本测已显式 mock resolver 返回空（fake_find_empty）→ 必须写 unknown，绝不降级 session_id
+    assert lines[-1] == "chat_id=unknown", "反查失败写 unknown，不降级 session_id"
+    assert "chat_id=sess-bubble" not in pushed[0], "降级的 session_id 不得进气泡"
+    assert "通知B" not in pushed[0], "新格式：聚合正文不进气泡"
+
+
+def test_bubble_chat_id_uses_resolved_uuid(monkeypatch):
+    """反查成功时气泡尾行是真 chat UUID（精确断言，防降级回归无牙）。"""
+    cps = pytest.importorskip("qwenpaw.app.console_push_store")
+    resolved = "d1f37ada-d32b-45a0-9d04-a9dcfbdc63f8"
+
+    class _Chat:
+        id = resolved
+
+    class _Match:
+        chat = _Chat()
+
+    async def fake_find(cfg, session_id, agent_id):
+        return [_Match()]
+
+    pushed = []
+
+    async def fake_push(session_id, text, *, sticky=False):
+        pushed.append(text)
+
+    async def ok(self, a, u, s, text):
+        return "ok", ""
+
+    monkeypatch.setattr(cps, "append", fake_push)
+    monkeypatch.setattr(Notifier, "_wake_once", ok)
+    # resolver 是运行时 import，patch 到模块源头上
+    import sys
+
+    resolver_mod = sys.modules.get("qwenpaw.app.chats.resolver")
+    if resolver_mod is None:
+        import qwenpaw.app.chats.resolver as resolver_mod
+    monkeypatch.setattr(resolver_mod, "find_chat_matches", fake_find)
+
+    nt = Notifier()
+    key = ("a", "u", "sess-uuid")
+    acc_key = ("a", "u", "sess-uuid", "console")
+
+    async def main():
+        await nt.deliver(key, PendingNotice(text="通知X"), wake_channel="console")
+        await wait_done(nt, acc_key)
+
+    run(main())
+    assert len(pushed) == 1
+    lines = pushed[0].split("\n")
+    # 三行格式：固定前缀 / 单条直通的通知首行 / chat_id 尾行
+    assert lines[0] == "[进程通知]", "首行是固定前缀"
+    assert lines[1] == "通知X", "单条通知第二行是通知首行，非聚合头"
+    assert lines[-1] == f"chat_id={resolved}", "尾行必须是 resolver 反查的真 UUID"
+    assert lines[-1] != "chat_id=sess-uuid", "不得用 session_id 冒充 chat_id"
 
 
 def test_join_notice_text_shapes():
@@ -220,3 +292,26 @@ def test_single_notice_passes_through_verbatim(monkeypatch):
 
     run(main())
     assert woken == ["[进程 #1 ✅ 已完成] exit=0"]
+
+
+def test_notifier_texts_separator_line(tmp_dir):
+    """v0.6.7：通知文本输出段同款分隔线家族；占位不加分隔线。"""
+    nt = Notifier()
+    # 有输出：完成/周期通知文本均含分隔线
+    log = os.path.join(tmp_dir, "p.log")
+    with open(log, "w", encoding="utf-8") as f:
+        f.write("notice-line\n")
+    mp = ManagedProcess(1, "python -c pass", ("a", "u", "s"), tmp_dir, log)
+    comp = nt.build_completion_text(mp)
+    peri = nt.build_periodic_text(mp)
+    assert "————以下为输出末尾————" in comp
+    assert "————以下为输出末尾————" in peri
+    assert "notice-line" in comp and "notice-line" in peri
+    # 空日志：占位，无分隔线
+    empty_log = os.path.join(tmp_dir, "empty.log")
+    open(empty_log, "w", encoding="utf-8").close()
+    mp2 = ManagedProcess(2, "python -c pass", ("a", "u", "s"), tmp_dir, empty_log)
+    comp2 = nt.build_completion_text(mp2)
+    peri2 = nt.build_periodic_text(mp2)
+    assert "（无输出）" in comp2 and "以下为" not in comp2
+    assert "（暂无输出）" in peri2 and "以下为" not in peri2

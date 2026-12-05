@@ -312,12 +312,16 @@ def test_router_rejects_missing_fields():
     assert resp.status_code == 400
 
 
-def test_web_api_router_contains_wake_channel():
-    """web_api.create_router() 单 router 双端点：chat-status + wake-channel。"""
+def test_web_api_router_contains_endpoints():
+    """web_api.create_router() 单 router 只挂 /wake-channel。
+
+    2026-12-05 退役：chat-status（官方 /api/chats/{id}/status 替代）与
+    临时 bubble-probe（前端改为直接读宿主气泡端点）均已移除，断言不得残留。
+    """
     pytest.importorskip("fastapi")
     import web_api
 
     router = web_api.create_router()
     paths = {r.path for r in router.routes}
-    assert "/chat-status" in paths
-    assert "/wake-channel" in paths
+    # 集合相等：任何多余端点（含退役的 chat-status/bubble-probe）都会让测试红
+    assert paths == {"/wake-channel"}, f"router 只应挂 wake-channel，实际：{paths}"

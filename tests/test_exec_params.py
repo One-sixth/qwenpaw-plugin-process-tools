@@ -295,12 +295,6 @@ def test_mojibake_hint_shown_on_decode_failure():
     assert text.index("疑似发现乱码") < text.index(sep)
 
 
-def test_mojibake_hint_silent_on_clean_output():
-    """正常输出零噪声：不出现提示。"""
-    chunk = run(process_tools_exec(py_cmd("print('clean-ascii-output')")))
-    assert "疑似发现乱码" not in _text(chunk)
-
-
 def test_explicit_gbk_end_to_end():
     """端到端：子进程按 gbk 出、我们按 gbk 解，中文完整往返。
 

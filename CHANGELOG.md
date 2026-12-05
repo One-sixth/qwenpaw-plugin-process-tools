@@ -1,6 +1,16 @@
 # Changelog
 
-## [Unreleased]
+## [0.8.0] - 2026-12-05
+
+> 本次三大变更：**exec 前台超时转后台（破坏性）**、**自动刷新从盲轮询改为通知事件驱动（行为变更）**、SDK 注册面迁移（换皮不换骨）。另含 Linux 杀组 P0 修复与 detach 返回文案精简。
+
+### Changed（行为变更）
+- **自动刷新改为通知事件驱动**：前端不再每 3s 盲猜状态 + runKey 去重（全局 `last_run_at` 跨会话漂移致重复刷/丢补刷），改为读宿主非消费气泡端点、按 `[进程通知]` 固定前缀与尾行 `chat_id=<真 UUID>` 识别本插件通知，再做 T1/T2 双次检查（前端 loading 态 + 官方 `GET /api/chats/{id}/status`）决定是否 reload；3s AbortController 超时略过、`reloadTriggered` 单次闸，无流程级互斥。气泡只改 UI 文本，唤醒 prompt 全文不变；chat_id 反查失败写 `unknown` + WARNING、不降级 session_id。
+- **detach 返回文案精简**：成功消息只留「分离进程 … 已启动（pid=…）+ 命令」两行，移除「不受本插件托管 / 无管道无日志 / 管理请自理」等保护说明句。
+
+### Removed（2026-12-05）
+- **`GET /api/process-tools/chat-status` 端点退役移除**：QwenPaw 官方已有 `GET /api/chats/{chat_id}/status`（`task_tracker.get_status` 直接返回 running/idle，精确到 chat、轻量），自造端点的 `run_at` 是 workspace 全局 `last_run_at`（跨会话漂移坑、无效刷新根因），不再需要。删除 `web_api.py:chat_probe` + `/chat-status` 路由 + `tests/test_web_api.py`，前端 `probe()` 改指向官方端点。详见知识库《QwenPaw源码聊天系统架构.md》第十一节。
+- **临时 `POST /bubble-probe` 端点 + 前端上报清理**：前端改为直接读宿主非消费气泡端点（`GET /console/push-messages`）驱动 T1/T2 自动刷新，无需插件中转上报。删后端端点 + 前端上报 fetch + X-Probe 头 + 装机日志 `bubble_probe.log`；dist 临时 zip/安装日志清掉（仅留 0.6.9/0.7.1/0.7.2 三个正式包）。`tests/test_messenger.py` 路由断言同步为只挂 wake-channel。注：上一条里「气泡探针保留、自动刷新仍关闭」为当时状态，现已更新为「事件驱动 reload 启用、中转端点移除」。
 
 ### Added（v0.8.0 前置，2026-12-05）
 - **exec 前台超时自动转后台**：`background=False` 的 `exec` 超时不再杀进程，改为返回 success 文案「已转入后台继续运行」（含 #N/pid/status/日志/后续操作提示），进程留在后台。`schemas.py`/`tools_schema.json`/`plugin.json meta.tools`/docstring 文案同步为「超时不杀、转后台」。

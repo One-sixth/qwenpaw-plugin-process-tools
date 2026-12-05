@@ -13,8 +13,8 @@ QwenPaw增强多进程工具。注册 6 个 Agent 工具，提供托管后台进
 | `sanitizer.py` | 输出净化：ANSI 剥离、CRLF 归一、`\r` 覆写折叠、增量解码（codec 可配，默认 utf-8） |
 | `manager.py` | ProcessManager 注册表 + ManagedProcess 内核（环形缓冲/守护等待/杀树）+ 子进程 env 构造（PYTHONUTF8 注入） |
 | `notifier.py` | 通知系统：注册制、完成幂等、周期任务、气泡+唤醒双投递 |
-| `web_api.py` | HTTP 状态端点：chat-status 转发 task_tracker running/idle + run 身份键（前端及时刷新伴生） |
-| `frontend/index.js` | 浏览器轮询脚本（零构建 ESM）：running × 发送按钮非 loading → reload 接直播；run 级去重每 run 至多两刷 |
+| `web_api.py` | HTTP 端点：只挂 POST /wake-channel（IM 信使）；原 chat-status 与临时 bubble-probe 均已于 2026-12-05 退役（官方 /api/chats/{id}/status 替代 + 前端直接读宿主气泡端点） |
+| `frontend/index.js` | 浏览器脚本（零构建 ESM）：1s 读宿主非消费气泡端点、解析 chat_id → T1/T2 判据驱动 reload（前端 loading 类 + 官方 status，3~4s 随机等待 + URL 复核） |
 | `tools/exec.py` | process_tools_exec（前台/后台/detach + env/name/hide_window/encoding/no_shell/shell） |
 | `tools/check.py` | process_tools_check（状态+输出尾部+日志路径） |
 | `tools/list.py` | process_tools_list（会话进程清单） |

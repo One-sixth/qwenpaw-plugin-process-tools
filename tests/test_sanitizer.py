@@ -81,3 +81,18 @@ def test_sanitize_full_one_shot():
     data = "\x1b[32mgreen\x1b[0m\rprogress done\n".encode()
     text = sanitize_full(data)
     assert text.strip() == "progress done"
+
+
+def test_pending_is_purified_view():
+    """增量 pending 视图须是净化后的文本（原样控制字符不留）。"""
+    s = Sanitizer()
+    s.feed(b"partial\x1b[31m text")
+    assert s.get_pending() == "partial text"
+
+
+def test_dangling_cr_pending_keeps_latest_segment():
+    """悬挂 CR（未见 \n）的 pending 只保留最新覆写段。"""
+    s = Sanitizer()
+    s.feed(b"50%\r75%")
+    assert s.get_pending() == "75%"
+    assert s.flush() == "75%\n"

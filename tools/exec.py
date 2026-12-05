@@ -289,13 +289,10 @@ async def process_tools_exec(
             logger.exception("process_tools_exec detach 启动失败")
             return make_error("启动进程", f"启动出错：{e}")
         label = f"「{escape_ctrl(str(name or '').strip()[:80])}」" if str(name or "").strip() else ""
-        shell_part = f'shell="{shell_used}"，' if shell_used else ""
+        shell_part = f'，shell="{shell_used}"' if shell_used else ""
         return make_success(
-            f"脱离进程 {label}已启动（pid={pid}，{shell_part}不受本插件托管）\n"
-            f"命令：{escape_ctrl(truncate_line(display_command, 120))}\n"
-            "该进程无管道无日志、不占名额、宿主退出后继续运行；"
-            "list/check/communicate/notice 对它全部无效。"
-            f"管理请用系统命令按 PID 自理（如 taskkill /F /T /PID {pid}）。"
+            f"分离进程 {label}已启动（pid={pid}{shell_part}）\n"
+            f"命令：{escape_ctrl(truncate_line(display_command, 120))}"
         )
 
     try:
