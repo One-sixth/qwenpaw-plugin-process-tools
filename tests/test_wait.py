@@ -22,7 +22,7 @@ def test_wait_single_completion():
     assert "completed" in text and "exit=0" in text
     assert "w-done" in text
     # v0.6.7：输出段融合式分隔线（wait 同款）
-    assert "————以下为输出末尾————" in text
+    assert "————stdout/stderr————" in text
 
 
 def test_wait_already_terminated_is_immediate():
@@ -80,7 +80,11 @@ def test_wait_multiple_all_semantics():
     assert "#1" in text and "#2" in text
     assert "全部结束" in text
     # v0.6.7：多进程逐段各带一条分隔线
-    assert text.count("————以下为输出末尾————") == 2
+    assert text.count("————stdout/stderr————") == 2
+    # 与通知聚合同款分隔线（前后各一空行）；独立字面量避免自证
+    expected_sep = "\n\n" + "─" * 24 + "\n\n"
+    assert expected_sep in text
+    assert text.count("─" * 24) == 1
 
 
 def test_wait_list_json_string_channel_defense():
@@ -111,13 +115,13 @@ def test_wait_multiple_timeout_shows_finished_part():
 
 
 def test_wait_tail_zero_status_only():
-    """tail_lines=0：只回状态行，无输出小节。
+    """max_output_chars=0：只回状态行，无输出小节。
 
     （不断言输出内容缺席——命令回显行自带命令行文本，是污染断言的经典陷阱）
     """
     async def _t():
         await process_tools_exec(py_cmd("print(112233)"), background=True)
-        return await process_tools_wait(1, timeout=30, tail_lines=0)
+        return await process_tools_wait(1, timeout=30, max_output_chars=0)
 
     chunk = run(_t())
     assert not is_error(chunk)

@@ -1,7 +1,7 @@
 {
   "id": "qwenpaw-plugin-process-tools",
   "name": "QwenPaw增强多进程工具",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "type": "tool",
   "description": "为 QwenPaw 增强多进程托管与交互能力：后台/前台进程启动、状态与日志查看、等待进程结束、stdin/stdout 交互、中断与强杀进程树、完成/周期通知自动唤醒。进程按会话隔离，编号 #N 单调分配。exec 支持 env 环境变量、detach 脱离托管、encoding 编解码、patch_win_py_utf8（Windows 跑 Python 时一键 UTF-8）、no_shell 原生直启、shell 选择（auto/pwsh/bash/cmd）、hide_window 隐窗、name 标签。附前端伴生：agent 忙碌而页面静止时自动刷新，后台任务唤醒后的处理回复实时可见，无需手动刷新。",
   "author": "onesixth",
@@ -24,37 +24,37 @@
     "tools": [
       {
         "name": "process_tools_exec",
-        "description": "启动一条 shell 命令作为托管进程运行。background=False 前台等待结束后返回净化输出（超时不杀进程，自动转入后台继续运行）；background=True 立即返回进程编号，进程后台持续运行。detach=True 启动不受托管的 OS 进程（只回 PID，托管能力全部失效）；no_shell=True 时 command 传 argv 列表原生直启。",
+        "description": "启动 shell 命令；可前台等待或后台运行，支持脱离托管与原生 argv 直启。",
         "icon": "🚀",
         "category": "runtime"
       },
       {
         "name": "process_tools_list",
-        "description": "列出当前会话的托管进程，每行：编号、状态、退出码、运行时长、命令摘要。\n已注册通知的运行中进程带 🔔 标记。",
+        "description": "列出本会话的托管进程与通知标记。",
         "icon": "📋",
         "category": "runtime"
       },
       {
         "name": "process_tools_check",
-        "description": "查看某个托管进程的当前状态：状态、退出码、已运行时长、命令、日志路径，以及输出日志末尾若干行。已结束进程同样可查。",
+        "description": "查看进程状态、退出码、时长与日志尾部。",
         "icon": "🔍",
         "category": "runtime"
       },
       {
         "name": "process_tools_wait",
-        "description": "前台等待一个或一批后台进程结束（all 语义：全部结束才返回）。超时只报「仍运行中」，绝不杀进程。已结束进程立即返回终态。",
+        "description": "等待一个或多个后台进程结束；超时不杀进程。",
         "icon": "⏳",
         "category": "runtime"
       },
       {
         "name": "process_tools_communicate",
-        "description": "与托管进程交互。action 四选一：write_stdin=写标准输入（应答提示/送代码）；read_stdout=读输出缓冲（增量续读）；send_sigint=发送中断（Windows 送 CTRL_BREAK，对 shell 包装的命令常无效，以返回里的「实测」行为准；要确定终止用 send_sigkill）；send_sigkill=强杀进程及子孙。",
+        "description": "给进程写 stdin、读日志、发中断或强杀进程树。",
         "icon": "🔌",
         "category": "runtime"
       },
       {
         "name": "process_tools_notice",
-        "description": "注册后台进程的完成/周期通知（进程结束推送状态并唤醒处理）；cancel=True 取消注册并撤回尚未投出的通知。\n⚠️ 通知只在会话空闲（你停止调用工具、回合结束）时投出：连续调工具期间挂起不出现、停手后补发。\n仅运行中进程可注册，已结束→报错并引导 process_tools_check。",
+        "description": "注册进程结束/周期通知并唤醒处理；可取消。",
         "icon": "🔔",
         "category": "runtime"
       }

@@ -52,15 +52,15 @@ if TYPE_CHECKING:  # pragma: no cover
     from .manager import ManagedProcess
 
 try:
-    from .utils import escape_ctrl, truncate_line
+    from .utils import AGG_SEPARATOR, escape_ctrl, tail_limit_note, truncate_line
 except ImportError:  # 兼容 pytest 直接以项目根导入
-    from utils import escape_ctrl, truncate_line
+    from utils import AGG_SEPARATOR, escape_ctrl, tail_limit_note, truncate_line
 
 logger = logging.getLogger(__name__)
 
 MIN_INTERVAL_SECONDS = 30  # 周期通知最小间隔（同设计文档）
 RECOMMENDED_INTERVAL_SECONDS = 900
-TAIL_LINES_IN_NOTICE = 10
+TAIL_CHARS_IN_NOTICE = 4096
 # 信使 HTTP 超时须大于 messenger.WAKE_AGENT_TIMEOUT_SECONDS（300s）
 MESSENGER_HTTP_TIMEOUT = 330.0
 # 聚合窗口（秒）：首条通知后至少等这么久，收集同会话后续通知；
@@ -213,25 +213,33 @@ class Notifier:
         head = (
             f"[进程 #{mp.num}{label} {state_cn}]"
             f" exit={mp.exit_code} 用时 {mins}m{secs:02d}s\n"
-            f"命令：{escape_ctrl(truncate_line(mp.command, 120))}\n"
-            f"日志：{mp.log_path}"
+            f"命令：{escape_ctrl(truncate_line(mp.command, 120))}"
         )
-        lines, _size = mp.get_log_tail(TAIL_LINES_IN_NOTICE)
-        if lines:
-            return head + "\n————以下为输出末尾————\n" + "\n".join(lines)
-        return head + "\n（无输出）"
+        # 内容 = 内存日志（落盘正文 + 未换行可变段）末尾 N 字符，残段不单独显示。
+        body, total = mp.get_mem_log_tail_chars(TAIL_CHARS_IN_NOTICE)
+        lost = "\n（日志落盘失败，内容可能缺失）" if mp.log_lost else ""
+        if not body:
+            return head + lost + "\n（无输出）"
+        note = tail_limit_note(total, min(len(body), TAIL_CHARS_IN_NOTICE))
+        return (head + lost + (f"\n{note}" if note else "")
+                + "\n————stdout/stderr————\n" + body)
 
     def build_periodic_text(self, mp: "ManagedProcess") -> str:
         mins, secs = divmod(int(mp.elapsed()), 60)
-        lines, _size = mp.get_log_tail(5)
+        body, total = mp.get_mem_log_tail_chars(TAIL_CHARS_IN_NOTICE)
         label = f"「{escape_ctrl(mp.name)}」" if mp.name else ""
         head = (
             f"[进程 #{mp.num}{label} 运行中] 已运行 {mins}m{secs:02d}s\n"
             f"命令：{escape_ctrl(truncate_line(mp.command, 120))}"
         )
-        if not lines:
-            return head + "\n（暂无输出）"
-        return head + "\n————以下为输出末尾————\n" + "\n".join(lines)
+        lost = "\n（日志落盘失败，内容可能缺失）" if mp.log_lost else ""
+        if not body:
+            return head + lost + "\n（暂无输出）"
+        note = tail_limit_note(total, min(len(body), TAIL_CHARS_IN_NOTICE))
+        return (
+            head + lost + (f"\n{note}" if note else "")
+            + "\n————stdout/stderr————\n" + body
+        )
 
     # ── 聚合投递（0.6.0：全部会话类型统一逻辑）──
 
@@ -272,7 +280,7 @@ class Notifier:
         """多条通知聚合为一条文本；单条原样直通。"""
         if len(items) == 1:
             return items[0]
-        sep = "\n\n" + "─" * 24 + "\n\n"
+        sep = AGG_SEPARATOR
         return f"【进程通知聚合 ×{len(items)}】\n\n" + sep.join(items)
 
     def _render_batch(self, batch: list) -> tuple:

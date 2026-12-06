@@ -23,6 +23,39 @@ _CALL_CTX: ContextVar = ContextVar("process_tools_sdk_context", default=None)
 
 LINE_CONTENT_TRUNCATE = 160
 DEFAULT_MAX_CHARS = 2048
+OUTPUT_TAIL_CHARS = 4096
+
+# ── 日志尾部字符读取（统一「输出末尾」语义） ─────────────────
+
+
+def read_log_tail_chars(path: str, max_chars: int = OUTPUT_TAIL_CHARS) -> Tuple[str, int]:
+    """读日志末尾若干字符 + 全文字符数（不做行内截断，无 <<<TRUNCATED>>>）。
+
+    Returns: ``(tail_text, total_chars)``；文件不存在/读取失败返回 ``("", 0)``。
+    """
+    if not os.path.isfile(path):
+        return "", 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:  # TOCTOU：isfile 过后被删/锁，与"不存在"同语义
+        return "", 0
+    total = len(text)
+    return (text[-max_chars:], total) if total > max_chars else (text, total)
+
+
+def tail_limit_note(total_chars: int, shown_chars: int) -> str:
+    """日志超长时生成分隔线上方的括号提示行（未超长返回空串）。"""
+    if total_chars <= shown_chars:
+        return ""
+    return (f"（日志共 {total_chars} 字符，以下只输出末尾 {shown_chars} 字符，"
+            "若要读取更早的数据，请用 communicate read_output 从左读）")
+
+
+# ── 聚合文本统一分隔（通知聚合 / wait 多进程共用）──────────────
+# 前后各一个空行；两处必须同一形态，抽常量避免字面量漂移。
+AGG_SEPARATOR = "\n\n" + "─" * 24 + "\n\n"
+
 
 # ── 会话上下文定位 ────────────────────────────────────────
 

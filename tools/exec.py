@@ -11,7 +11,6 @@ from typing import Optional, Union
 try:
     from ..manager import get_manager
     from ..utils import (
-        count_log_lines,
         escape_ctrl,
         get_tool_base_dir,
         make_error,
@@ -24,13 +23,13 @@ try:
         resolve_cwd,
         resolve_encoding,
         resolve_shell_argv,
+        tail_limit_note,
         truncate_line,
         windows_utf8_prefix,
     )
 except ImportError:  # 兼容 pytest 直接以项目根导入
     from manager import get_manager
     from utils import (
-        count_log_lines,
         escape_ctrl,
         get_tool_base_dir,
         make_error,
@@ -43,6 +42,7 @@ except ImportError:  # 兼容 pytest 直接以项目根导入
         resolve_cwd,
         resolve_encoding,
         resolve_shell_argv,
+        tail_limit_note,
         truncate_line,
         windows_utf8_prefix,
     )
@@ -102,28 +102,21 @@ async def _wait_race(mp, wait_timeout):
 
 def _background_on_timeout_message(mp, timeout, shell_line, enc_note, mo_chars=0) -> dict:
     """前台超时：进程留后台，返回 success 文案（不杀、不含「已终止」）。"""
-    lines, _size = mp.get_log_tail(20)
-    tail = "\n".join(lines) if lines else ""
-    # 与正常退出分支一致应用 max_output_chars（schema 契约）
-    if mo_chars > 0 and len(tail) > mo_chars:
-        tail = tail[:mo_chars] + "\n<<<TRUNCATED>>>"
-    hint = mojibake_hint(tail)
-    out_part = (
-        f"\n————以下为输出末尾————\n{tail}" if lines else "\n（无输出）"
-    )
+    # 内容 = 内存日志（落盘正文 + 未换行可变段）末尾 N 字符，残段不单独显示。
+    body, total = mp.get_mem_log_tail_chars(mo_chars if mo_chars > 0 else 4096)
+    hint = mojibake_hint(body)
+    note = tail_limit_note(total, min(len(body), mo_chars if mo_chars > 0 else 4096))
+    lost = "\n（日志落盘失败，内容可能缺失）" if mp.log_lost else ""
+    out_part = f"\n————stdout/stderr————\n{body}" if body else "\n（无输出）"
     label = f"「{escape_ctrl(mp.name)}」" if mp.name else ""
-    # status 动态读：_monitor 异步更新，超时边缘退出时不硬编码 running
     return make_success(
-        f"进程 #{mp.num}{label} 前台等待 {timeout} 秒超时，不再前台等待、留在后台"
-        f"（pid={mp.pid}，当前 status={mp.status}）\n"
+        f"进程 #{mp.num}{label} 前台等待 {timeout} 秒超时 → 后台继续运行\n"
         f"命令：{escape_ctrl(truncate_line(mp.command, 120))}\n"
         f"{shell_line}"
         f"{enc_note}\n"
-        f"日志：{mp.log_path}\n"
-        f"后续：process_tools_check({mp.num}) 看状态 / "
-        f"process_tools_wait({mp.num}) 继续等 / "
-        f"process_tools_notice({mp.num}) 挂完成通知 / "
-        f"process_tools_communicate({mp.num}, send_sigkill) 主动终止"
+        f"可以 wait 等待、communicate 管理、notice 挂完成通知"
+        + lost
+        + (f"\n{note}" if note else "")
         + (f"\n{hint}" if hint else "")
         + out_part,
     )
@@ -144,22 +137,22 @@ async def process_tools_exec(
     no_shell: bool = False,
     shell: str = "auto",
 ):
-    """启动一条 shell 命令作为托管进程运行。background=False 前台等待结束后返回净化输出（超时不杀进程，自动转入后台继续运行）；background=True 立即返回进程编号，进程后台持续运行。detach=True 启动不受托管的 OS 进程（只回 PID，托管能力全部失效）；no_shell=True 时 command 传 argv 列表原生直启。
+    """启动托管 shell 命令；前台等待结束（超时转后台不杀进程）或后台立即返回编号。
 
     Args:
-        command: 要执行的 shell 命令字符串（语法随 shell 参数，跨平台自行负责）；no_shell=True 时改传 argv 列表（如 ["python", "-c", "print(1)"]，或其 JSON 数组字符串）。
-        background: 是否后台运行。False=前台等待结束再返回（默认），True=启动后立即返回进程编号。
-        timeout: 前台模式等待秒数，超时不杀进程，自动转入后台继续运行，返回超时前输出末尾倒数 20 行（success 语义）。0 或负数表示永不超时一直等。后台模式忽略此参数。
-        cwd: 工作目录，相对路径相对于第一个项目目录（未配置项目目录时相对于 workspace）。空串表示使用项目目录（未配置时 workspace）。
-        max_output_chars: 前台模式返回输出的字符上限，超出则截断并提示完整日志路径，上限 16384。
-        name: 给人看的进程标签（≤80 字符），出现在 exec/check/list 与通知里，多进程并跑时方便认亲；纯展示不影响执行。
-        env: 增量环境变量，传 JSON 字典（如 {"PYTHONUNBUFFERED": "1"}），在宿主环境之上叠加、只对本进程生效。
-        hide_window: Windows 下隐藏子进程的控制台窗口（CREATE_NO_WINDOW），跑不该弹窗的脚本时用；POSIX 忽略，与 detach=True 无叠加意义。
-        detach: True 时启动完全不受本插件控制的脱离进程：立即返回 OS 级 PID（不是 #N 编号），无 stdin/stdout/stderr 管道（输出丢弃，需要就自己在 command 里重定向）、无超时、不进注册表（list/check/communicate/notice 都看不到它）、宿主退出不被清理、不占名额。之后管理需用系统命令按 PID 自理（Windows taskkill /F /T /PID、POSIX kill；注意 PID 是 shell 进程，杀整树要 /T）。background/timeout/max_output_chars/encoding 参数失效。
-        encoding: 管道编解码 codec（输出解码与 stdin 编码共用）。auto（默认）=本机原生编码（Windows 取控制台码页，中文系统即 GBK，返回信息会写明实际值）；输出乱码或 stdin 中文失配时显式指定（如 utf-8 / gbk / cp437），未知 codec 会报错。
-        patch_win_py_utf8: 仅在 Windows 有效，其他系统忽略。跑 Python 程序时推荐启用：向子进程注入 PYTHONUTF8=1、把 PowerShell 控制台 IO 编码钉成 UTF-8，并强制按 utf-8 解码（为 true 时忽略 encoding 参数，返回信息会注明）。
-        no_shell: True=不经 shell 的原生直启（create_subprocess_exec），command 必须传 argv 列表；无重定向/管道/&&/通配符等 shell 语义（想要就得自己套一层 shell 命令），换来零引号地狱与元字符误伤。注意直启目标本身就是 cmd/sh 类解释器时，它会再解析自己的命令行，元字符免疫只对 argv 传参的真程序（python/git 等）有效。
-        shell: 命令解释器：auto（默认——Windows pwsh > powershell > cmd、Linux bash > sh、macOS zsh > bash > sh，按可用性自动回落；旧值 default 等同 auto）/ pwsh（PowerShell 语法，Windows PowerShell 5.1 兜底）/ bash / cmd（Windows 原生 cmd.exe /c，仅 Windows：cmd 内建命令与 %VAR% 展开原样可用，引号路径直接写、不需要 & 调用符）。显式选定的 shell 不适用或找不到时报错引导，不静默换壳。no_shell=True 时忽略。PowerShell 下以引号开头的 exe 路径会自动补 `&` 调用运算符，$var 是 PS 插值语法。
+        command: shell 命令字符串；no_shell=True 时传 argv 列表。
+        background: False=前台等待（默认），True=后台立即返回编号。
+        timeout: 前台等待秒数；超时转后台不杀、返回末尾输出；≤0=一直等。后台忽略。
+        cwd: 工作目录；相对路径挂第一个项目目录，空串=项目目录。
+        max_output_chars: 返回末尾字符数，0 视为 1，上限 16384。
+        name: 进程标签（≤80 字符），纯展示。
+        env: 增量环境变量字典，只对本进程生效。
+        hide_window: Windows 隐藏控制台窗口；POSIX 忽略。
+        detach: 脱离托管，只回 PID、无日志无管道、不受管理；其余参数失效。
+        encoding: 管道编解码 codec；auto=本机原生编码。
+        patch_win_py_utf8: Windows 跑 Python 推荐开启，强制 UTF-8 并忽略 encoding。
+        no_shell: 原生 argv 直启，无 shell 语义。
+        shell: auto / pwsh / bash / cmd；显式指定不可用时报错，不静默换壳。
     """
     # ── Windows Python UTF-8 补丁（非 Windows 忽略）──
     patch_utf8 = bool(patch_win_py_utf8) and os.name == "nt"
@@ -336,7 +329,6 @@ async def process_tools_exec(
             f"命令：{escape_ctrl(truncate_line(mp.command, 120))}\n"
             f"{shell_line}"
             f"{enc_note}\n"
-            f"日志：{mp.log_path}\n"
             f"后续可用 process_tools_check({mp.num}) 查状态、"
             f"process_tools_communicate({mp.num}, ...) 交互、"
             f"process_tools_notice({mp.num}) 挂完成通知。"
@@ -373,35 +365,24 @@ async def process_tools_exec(
 
     elapsed = time.time() - start_ts
     mins, secs = divmod(int(elapsed), 60)
-    output = mp.get_log_text()
-    hint = mojibake_hint(output)
+    body, total = mp.get_mem_log_tail_chars(mo_chars if mo_chars > 0 else 4096)
     label = f"「{escape_ctrl(mp.name)}」" if mp.name else ""
     header = (
         f"进程 #{mp.num}{label} 结束（exit={mp.exit_code}，用时 {mins}m{secs:02d}s）\n"
         f"命令：{escape_ctrl(truncate_line(mp.command, 120))}\n"
         f"{shell_line}"
         f"{enc_note}"
+    )
+    limit = mo_chars if mo_chars > 0 else 4096
+    note = tail_limit_note(total, min(len(body), limit))
+    hint = mojibake_hint(body)
+    lost = "\n（日志落盘失败，内容可能缺失）" if mp.log_lost else ""
+    return make_success(
+        header
+        + lost
         + (f"\n{hint}" if hint else "")
+        + (f"\n{note}" if note else "")
+        + (f"\n————stdout/stderr————\n{body}" if body else "\n（无输出）")
     )
-    if len(output) > mo_chars:
-        # 续读锚点：被截断的那一行（含半行）从 1 开始计数；总行数按真实
-        # 日志文件流式统计，不用 get_log_text() 的省略版（大日志中间会
-        # 插入省略标记，行数会失真）。
-        shown = output[:mo_chars]
-        start_line = shown.count("\n") + 1
-        total_lines = count_log_lines(mp.log_path)
-        return make_success(
-            f"{header}\n（输出超出 {mo_chars} 字符，超出部分截断；"
-            f"如需更多可从完整日志第 {start_line} 行开始读取，"
-            f"共 {total_lines} 行。完整日志路径：{mp.log_path}）\n"
-            "————以下为stdout/stderr输出————\n"
-            f"{shown}\n<<<TRUNCATED>>>"
-        )
-    text = (
-        f"{header}\n————以下为stdout/stderr输出————\n{output}"
-        if output
-        else f"{header}\n（无输出）"
-    )
-    return make_success(text)
 
 

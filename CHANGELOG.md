@@ -1,12 +1,41 @@
 # Changelog
 
+## [0.9.0] - 2026-12-07
+
+> ⚠️ **破坏性 API 变更**：`read_stdout` → `read_output`、`read_offset` 由**字节**偏移改为**字符**偏移、`max_bytes` → **`read_size`**（曾短暂命名 `max_chars`，已定稿为 `read_size`）；**不保留旧别名**，依赖旧接口的外部脚本会失效。越界 `read_offset` 截断到 N->N、不报错。
+
+### Changed
+
+- **废弃 512KB 环形缓冲，输出统一读净化日志**：`read_output` 从日志全文按字符偏移增量读（0=从头），单次上限 `read_size`（默认 8192、上限 10000）；删除 `RING_LIMIT`/`get_buffer`/`dropped_bytes`/`total_out` 与内存环形缓冲，不再有旧数据被挤出的上限陷阱。
+- **日志路径策略收敛为「仅 check」**：`check` 无条件给路径（含空输出分支）；exec 正常/超时、notifier 完成/周期、wait、communicate、list 均不给路径。超长提示改指 `communicate read_output 从左读`——不再需要路径也能读全文，上批「路径仅超长显示」的方案随之废弃。
+- **未换行残段以普通行展示（7 工具）**：check / wait / exec 正常 / exec 超时 / notifier 完成 / 周期 / read_output 在输出段末尾显示未换行残段的普通行（无标签、克隆+加 `\n`+清洗），空输出早退分支也拼；最多 160 字符、不计入 `max_output_chars`。`sanitizer.feed()` 对中间悬空 `\r` 源头折叠防进度条残段累积；末尾 `\r` 保留给下个 chunk 拼 `\n`（CRLF 跨 chunk 不丢行）。
+- **日志写失败不再静默**：`_log_lost` 暴露给 check / read_output，显示「日志落盘失败，内容可能缺失」；告警文案由「仅存环形缓冲」改为「不可恢复」。
+- **`read_output` 回显加开头定位行**：格式改为 `[日志共 N 字符（含末端可变段 P 字符），当前正在阅读 X -> Y 区间]`（P=0 不显示括号，括号=给 AI 的「末尾不稳」提示）；**有内容时**上下两条 `————————` 包裹，**空切片只写「（无内容）」、不画分隔线**；去掉末尾「未读完，续读传 read_offset=Y」提示。
+- **内存日志切片模型（用户重新梳理定稿）**：内存日志 = 真实落盘日志 + 净化后可变段（调用时临时拼出、结束即丢；半行在程序结束前不落盘）；`N`/`X`/`Y` 都是内存日志的字符偏移，`X = min(read_offset, N)`、`Y = min(X + read_size, N)`（越界截断到 N->N，不报错）；**输出内容 = 内存日志 `[X,Y)` 切片**，可变段只在落在区间内时显示（可部分切片），空切片写「（无内容）」。半行落盘后占正文原位，按原 Y 续读不重不漏。
+- **超长可变段不再截 160（复审发现）**：`read_output` 的可续读内容不做 160 行截断（仍受 `read_size` 上限），N/X/Y 与显示一致；此前从 `pending_line()` 照搬的 160 截断会让半行落盘后按回显 Y 续读跳过被截部分（静默丢字）。check / wait 等工具的残段展示仍保留 160 截断。
+- **schema 与代码注释显式脱钩**：`schemas.py` 是 LLM 可见契约唯一来源，`tools_schema.json` 保留为可读快照供人工核查；`show_tool_schema.py` 移除 `--check` 漂移守门（含 meta.tools 逐字同源校验），只留无参数生成。6 个工具 docstring 改为「一句话用途 + 每参数一行极短注释」，不再复述 schema；`plugin.json meta.tools` 6 条改为独立的 UI 一句话短文案。改 schema 后仍需重生成快照，但不再有工具强制校验副本一致。
+- **`group` 支持 `send_sigkill`、默认改为 True**：`communicate` 把 `group` 传进 `mp.kill(group=...)`；`kill()` 新增 `group=False` 分支（POSIX `os.kill(pid, SIGKILL)` / Windows `proc.kill()`，只杀主进程、会留孤儿），默认 True 保持整组/整树。`send_sigint` 默认值同改 True（POSIX 从只中断主进程变整组；Windows 本来就整组无变化）。`send_sigkill` 的 `status != "running"` 短路按作者裁决保留不动。`tools_schema.json` 由作者手工同步（该子步骤未再动快照）。
+- **`read_size` 上限 65536 → 10000（契约反向同步）**：作者手改 `tools_schema.json` 将上限写为 10000，本批把该快照**反向同步**回 `schemas.py`（一次性反转方向，之后仍以 `schemas.py` 为唯一来源），并把 `communicate` 实际 clamp 同步改为 10000；docstring 上限同步。该子步骤未再改快照文件；快照由作者手工同步时更新。本批改名/参数类子步骤已重生成快照，仅 `group`/`read_size` 两步为手工同步。
+- **wait 多进程聚合改用统一分隔线**：多个进程的结果块之间改用与通知聚合相同的 `────────────────────────`（前后各一空行）；抽取 `utils.AGG_SEPARATOR` 常量供 `notifier._join_notice_text` 与 `wait` 共用，避免两处字面量漂移。首行 header 到第一块之间仍是空行、不加分隔线。
+- **`read_output` 大日志改无状态流式索引读**：`manager.read_log_from` 每次调用流式扫描一遍日志、只保留稀疏检查点（每 65536 字符一条「字符序号 → 字节偏移」，不驻留全文），再 `seek` 到目标处读所需区间；`(text, next_offset, total_chars)` 返回契约与字符偏移口径不变。32MB 日志实测每次读约 60ms（原全文读约 24ms）、峰值内存 <1MB（原 128MB）、输出与全文切片逐字一致；无跨调用状态，进程重启无需重建。
+- **`read_output` 参数校验 + `check` 内容模型**：`read_size` 非正数（0 / 负数）显式报错，不再静默夹成 1；超限（>10000）在定位行注明「read_size 因超限已截断到 10000」。`check` 的输出内容改为「落盘正文 + 未换行残段」拼成的内存日志末尾 N 字符，残段不再单独一行展示；stdout 分隔线与头部元数据不变，正文与残段都为空才显示「（暂无输出）」。
+- **残段并入正文扩展到全部输出工具（check / wait / exec / 完成与周期通知）**：上述五处由「落盘正文 + 末尾单独一行残段」改为与 check 相同的内存日志模型——`get_mem_log_tail_chars` 拼出正文+残段再截末尾 N 字符，残段不再单独一行、不再有「（暂无输出）下挂变尾」的割裂输出；各工具原有占位文案（「无输出」/「暂无输出」）与 stdout 分隔线保持不变。**`max_output_chars=0`（只看状态）语义收紧**：check 与 wait 的 0 分支不再单独显示残段，纯元数据、正文与残段都不输出。残段随内存日志受 `max_output_chars` 截尾、不再单独做 160 字符截断与控制符转义（与 check 现状一致）；`read_output` 的可续读内容仍不截 160。上文「未换行残段以普通行展示（7 工具）」条目所述残段单独一行展示已被本条覆盖（仅 `read_output` 的切片内可变段仍保留）。复审加固：`get_mem_log_tail_chars(max_chars<=0)` 显式返回空串（避免 `mem[-0:]` 退化全文的静默陷阱，六个调用点虽已规避 0 但作为公共方法补防御），并补直接边界测试（空正文+残段、截尾、0/负数、悬空 `\r`）。
+
+
+
+
 ## [0.8.0] - 2026-12-05
 
 > 本次三大变更：**exec 前台超时转后台（破坏性）**、**自动刷新从盲轮询改为通知事件驱动（行为变更）**、SDK 注册面迁移（换皮不换骨）。另含 Linux 杀组 P0 修复与 detach 返回文案精简。
 
 ### Changed（行为变更）
+
+- **日志路径改为仅超长时显示 + 「日志文件」简写为「日志」**：括号提示文案由 `（日志文件共 N 字符…请用 read 工具读取日志文件）` 精简为 `（日志共 N 字符…请用 read 工具读取日志）`；日志路径不再无条件输出，改为与括号提示同一判断（`total > 显示字数`）才显示——`check`（原先无条件）、`exec` 正常结束（原先无路径，现条件显示）、`exec` 超时（原先无条件，且「日志文件：」改「日志：」）、notifier 完成通知（原先无条件）均如此；exec 后台启动分支移除路径行，wait / notifier 周期 / communicate / list 本就无路径、保持。`chars=0` 或无输出时不显示路径。目的=减少路径反复出现占用的上下文 token，超长需读全文时仍保留路径锚点。测试同步：短输出断言无路径、超长断言有路径，新增 notifier 完成通知条件显示专测。
+
 - **自动刷新改为通知事件驱动**：前端不再每 3s 盲猜状态 + runKey 去重（全局 `last_run_at` 跨会话漂移致重复刷/丢补刷），改为读宿主非消费气泡端点、按 `[进程通知]` 固定前缀与尾行 `chat_id=<真 UUID>` 识别本插件通知，再做 T1/T2 双次检查（前端 loading 态 + 官方 `GET /api/chats/{id}/status`）决定是否 reload；3s AbortController 超时略过、`reloadTriggered` 单次闸，无流程级互斥。气泡只改 UI 文本，唤醒 prompt 全文不变；chat_id 反查失败写 `unknown` + WARNING、不降级 session_id。
 - **detach 返回文案精简**：成功消息只留「分离进程 … 已启动（pid=…）+ 命令」两行，移除「不受本插件托管 / 无管道无日志 / 管理请自理」等保护说明句。
+- **输出末尾统一为字符截断（发版后未提交改动，破坏性 API 变更）**：`check` / `wait` 移除 `tail_lines` 参数，统一改为 `max_output_chars`（默认 4096，0=不看输出）；exec 正常分支与超时分支、notifier 完成/周期通知也统一取日志末尾 4096 字符。彻底移除 `read_log_tail` 的行内 `<<<TRUNCATED>>>` 标记（超长日志行不再半截显示）；日志段分隔线统一为 `————stdout/stderr————`（纯符号、无中文）；日志超长时在分隔线**上方**单独一行提示 `（日志文件共 N 字符，以下只输出末尾 M 字符，若要读取更早的数据，请用 read 工具读取日志文件）`，未超长不显示。内部 `read_log_tail`（按行）保留供既有用途，`get_log_tail_chars` 为新统一入口。schema 三件套同步。
+- **exec 前台超时文案重排（发版后未提交改动；截断提示文案随后被上方「输出末尾统一为字符截断」条替换，本条保留为当时状态）**：首行改极简 `进程 #N「name」 前台等待 N 秒超时 → 后台继续运行`（去掉 pid/status 括号）；元信息区改为 `日志文件：...` + `可以 wait 等待、communicate 管理、notice 挂完成通知` 简称引导行；超字数时**真正倒取输出末尾 N 字**（原先取开头再截断，与「以下为输出末尾」标题矛盾），截断提示 `（输出只显示末尾 N 字，完整内容见日志文件）` 只在触发时出现于分隔线之前，输出段不再有 `<<<TRUNCATED>>>` 标记。测试同步：旧弱断言改精确钉首行/引导行，新增倒取末尾专测。
 
 ### Removed（2026-12-05）
 - **`GET /api/process-tools/chat-status` 端点退役移除**：QwenPaw 官方已有 `GET /api/chats/{chat_id}/status`（`task_tracker.get_status` 直接返回 running/idle，精确到 chat、轻量），自造端点的 `run_at` 是 workspace 全局 `last_run_at`（跨会话漂移坑、无效刷新根因），不再需要。删除 `web_api.py:chat_probe` + `/chat-status` 路由 + `tests/test_web_api.py`，前端 `probe()` 改指向官方端点。详见知识库《QwenPaw源码聊天系统架构.md》第十一节。

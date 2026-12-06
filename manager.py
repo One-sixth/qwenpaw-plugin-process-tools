@@ -6,8 +6,8 @@
 - 子进程走 asyncio.create_subprocess_shell（无 PTY，管道合并
   stderr→stdout 模拟单流），单一 reader 任务读 stdout（asyncio
   StreamReader 由事件循环内部 add_reader 驱动，天然安全）；
-- 输出三路之两路：512KB 环形缓冲（供 read_stdout 回放）+
-  净化日志落盘（供 check/notice/用户读取）；
+- 输出统一走净化日志落盘（供 check/wait/notice/read_output 读取）；
+  不再维护内存环形缓冲；
 - 共享 _exit_future 用 asyncio.shield 保护（wait_for 超时取消会沿
   await 链撕毁共享 future，伤害其他等待者）；
 - 前台等待被取消时尽力 kill + 短等，绝不留孤儿；
@@ -22,7 +22,7 @@
 """
 
 import asyncio
-import collections
+import bisect
 import json
 import logging
 import os
@@ -32,24 +32,26 @@ import time
 from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
 try:
-    from .sanitizer import Sanitizer
+    from .sanitizer import Sanitizer, pending_display
     from .utils import (
         agent_aliases,
         escape_ctrl,
         get_data_dir,
         read_log_tail,
+        read_log_tail_chars,
         sanitize_session_token,
         session_file_candidates,
         session_key,
         workspaces_root,
     )
 except ImportError:  # 兼容 pytest 直接以项目根导入
-    from sanitizer import Sanitizer
+    from sanitizer import Sanitizer, pending_display
     from utils import (
         agent_aliases,
         escape_ctrl,
         get_data_dir,
         read_log_tail,
+        read_log_tail_chars,
         sanitize_session_token,
         session_file_candidates,
         session_key,
@@ -60,8 +62,8 @@ logger = logging.getLogger(__name__)
 
 # ── 常量 ──────────────────────────────────────────────────
 
-RING_LIMIT = 512 * 1024  # 环形缓冲上限（字节），同设计文档
 READ_CHUNK = 4096
+READ_INDEX_STEP = 65536  # 无状态流式扫描的检查点间隔（字符）
 KILL_GRACE_SECONDS = 3.0
 LOG_KEEP_DAYS = 30
 
@@ -177,12 +179,6 @@ class ManagedProcess:
         self._exit_future: Optional[asyncio.Future] = None
         self._killed_by_us = False
 
-        # 环形缓冲（原始字节，带全局偏移）
-        self._ring: collections.deque = collections.deque()
-        self._ring_bytes = 0
-        self._dropped_bytes = 0
-        self._total_out = 0
-
         # 通知挂点：async def listener(mp, event:str)
         self._listeners: List[Callable] = []
 
@@ -249,12 +245,12 @@ class ManagedProcess:
             # ValueError：句柄已被意外关闭；OSError：磁盘满/IO 错
             self._log_lost = True
             logger.warning(
-                "proc #%d 日志落盘失败（后续输出仅存环形缓冲）：%s",
+                "proc #%d 日志落盘失败（后续输出不可恢复）：%s",
                 self.num, e,
             )
 
     async def _read_loop(self) -> None:
-        """唯一读取任务：拉干 stdout，喂环形缓冲与净化日志。
+        """唯一读取任务：拉干 stdout，喂净化日志。
 
         读管道本身的异常上抛（交给 _monitor 兜底杀进程）；
         日志写异常在 _write_log 内部消化，不会杀死 reader。
@@ -264,8 +260,6 @@ class ManagedProcess:
             data = await self._proc.stdout.read(READ_CHUNK)
             if not data:
                 break
-            self._push_ring(data)
-            self._total_out += len(data)
             text = self._sanitizer.feed(data)
             if text:
                 self._write_log(text)
@@ -412,8 +406,8 @@ class ManagedProcess:
         except Exception as e:  # noqa: BLE001
             return f"发送信号失败：{e}"
 
-    async def kill(self) -> str:
-        """强杀（含子孙进程），尽力等待收尾，绝不留孤儿。"""
+    async def kill(self, group: bool = True) -> str:
+        """强杀进程；默认连子孙一起（group=False 只杀主进程，会留孤儿）。"""
         assert self._proc is not None
         self._killed_by_us = True
         pid = self._proc.pid
@@ -422,13 +416,19 @@ class ManagedProcess:
             if os.name == "posix":
                 import signal
 
-                # 用 spawn 时缓存的 pgid，不再运行时 getpgid(pid)：主进程被
-                # wait() 回收后 getpgid 必抛 ESRCH（底稿 §4.1 实验 B2），
-                # 一个后代都杀不掉。_pgid 缺失时也 proc.kill() 兜底。
-                if self._pgid is None:
+                if not group:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                        note = f"已 SIGKILL 主进程 {pid}（不含子进程）"
+                    except ProcessLookupError:
+                        note = f"主进程 {pid} 已不存在"
+                elif self._pgid is None:
                     self._proc.kill()
                     note = f"无缓存 pgid，已 SIGKILL 主进程 {pid}"
                 else:
+                    # 用 spawn 时缓存的 pgid，不再运行时 getpgid(pid)：主进程被
+                    # wait() 回收后 getpgid 必抛 ESRCH（底稿 §4.1 实验 B2），
+                    # 一个后代都杀不掉。_pgid 缺失时也 proc.kill() 兜底。
                     try:
                         os.killpg(self._pgid, signal.SIGKILL)
                         note = f"已 SIGKILL 进程组 {self._pgid}"
@@ -437,6 +437,9 @@ class ManagedProcess:
                     except Exception:  # noqa: BLE001 — EPERM 等仍兜底
                         self._proc.kill()
                         note = f"killpg 失败，已 SIGKILL 主进程 {pid}"
+            elif not group:
+                self._proc.kill()
+                note = f"已终止主进程 {pid}（不含子进程）"
             else:
                 try:
                     await asyncio.to_thread(_taskkill_tree, pid)
@@ -452,58 +455,78 @@ class ManagedProcess:
 
     # ── 输出 ──
 
-    def _push_ring(self, data: bytes) -> None:
-        self._ring.append(data)
-        self._ring_bytes += len(data)
-        while self._ring_bytes > RING_LIMIT and len(self._ring) > 1:
-            old = self._ring.popleft()
-            self._ring_bytes -= len(old)
-            self._dropped_bytes += len(old)
+    def read_log_from(self, offset: int, max_chars: int) -> Tuple[str, int, int]:
+        """从净化日志的**字符偏移**处读一段（read_output 的数据源）。
 
-    def get_buffer(self, offset: int, max_bytes: int) -> Tuple[int, bytes, int]:
-        """从环形缓冲取 [offset, ...) 的原始字节。
-
-        offset 早于缓冲起点时自动抬升（旧数据已被挤出）。
-
-        Returns:
-            (实际返回的起始偏移, 字节, 下一个可读偏移)
+        Returns: ``(text, next_offset, total_chars)``。空日志/文件不存在返回
+        ``("", 0, 0)``。无状态：每次调用流式扫描一遍，只保留稀疏检查点
+        （字符序号 → tell() 位置令牌），不驻留全文；再 seek 到目标处读所需区间。
+        ``newline=""`` 避免 universal newline 把 ``\\r\\n`` 归一导致偏移错位。
         """
-        offset = max(offset, self._dropped_bytes)
-        pos = self._dropped_bytes
-        chunks: List[bytes] = []
-        total = 0
-        for chunk in self._ring:
-            end = pos + len(chunk)
-            if end > offset and total < max_bytes:
-                take = chunk[max(0, offset - pos) :]
-                if total + len(take) > max_bytes:
-                    take = take[: max_bytes - total]
-                chunks.append(take)
-                total += len(take)
-            pos = end
-            if total >= max_bytes:
-                break
-        data = b"".join(chunks)
-        start = offset if data else min(offset, self._total_out)
-        return start, data, start + len(data)
+        if not os.path.isfile(self.log_path):
+            return "", 0, 0
+        points = []  # (字符序号, tell() 位置令牌)；间隔检查点，不存全文
+        with open(
+            self.log_path, "r", encoding="utf-8", errors="replace", newline="",
+        ) as f:
+            chars = 0
+            while True:
+                byte_pos = f.tell()  # 必须在 read 之前取，否则字符/字节配对错位
+                block = f.read(READ_INDEX_STEP)
+                if not block:
+                    break
+                points.append((chars, byte_pos))
+                chars += len(block)
+            total = chars
+            start = min(max(offset, 0), total)
+            if not points:
+                return "", 0, 0
+            if max_chars <= 0:
+                return "", start, total
+            # 显式按字符序号键定位：tell() 在 CRLF 后会返回 > sys.maxsize 的
+            # 不透明 cookie，不能用 (start, sys.maxsize) 当哨兵。
+            idx = bisect.bisect_right([p[0] for p in points], start) - 1
+            char_start, byte_start = points[idx]
+            f.seek(byte_start)
+            text = f.read(start - char_start + max_chars)
+            chunk = text[start - char_start : start - char_start + max_chars]
+        return chunk, start + len(chunk), total
 
     def pending_output(self) -> str:
         """尚未落完整行的净化残段（实时尾部展示用）。"""
         return self._sanitizer.get_pending()
 
-    @property
-    def dropped_bytes(self) -> int:
-        """已被环形缓冲挤出（丢弃）的最旧字节数。"""
-        return self._dropped_bytes
+    def pending_display(self) -> str:
+        """残段的展示形态：克隆 + 加 `\\n` + 清洗的普通单行（不动原残段）。"""
+        return pending_display(self._sanitizer._pending)
 
     @property
-    def total_out(self) -> int:
-        """进程累计产出的原始字节总数（= 下一个可写偏移）。"""
-        return self._total_out
+    def log_lost(self) -> bool:
+        """日志落盘是否失败过（True = 后续输出不可恢复，工具须提示）。"""
+        return self._log_lost
 
     def get_log_tail(self, tail_lines: int = 20) -> Tuple[List[str], int]:
         """读净化日志尾部若干行 + 日志字节大小。"""
         return read_log_tail(self.log_path, tail_lines)
+
+    def get_log_tail_chars(self, max_chars: int = 4096) -> Tuple[str, int]:
+        """读净化日志末尾若干字符 + 全文字符数（无行内截断）。"""
+        return read_log_tail_chars(self.log_path, max_chars)
+
+    def get_mem_log_tail_chars(self, max_chars: int) -> Tuple[str, int]:
+        """内存日志（落盘正文 + 未换行可变段）末尾字符 + 全文字符数。"""
+        text = ""
+        if os.path.isfile(self.log_path):
+            with open(
+                self.log_path, "r", encoding="utf-8", errors="replace", newline="",
+            ) as f:
+                text = f.read()
+        mem = text + self.pending_display()
+        total = len(mem)
+        # max_chars<=0 时 mem[-0:] 会退化成全文，须显式返回空串（仍报全文字符数）。
+        if max_chars <= 0:
+            return "", total
+        return (mem[-max_chars:], total) if total > max_chars else (mem, total)
 
     def get_log_text(self, max_chars: int = 262144) -> str:
         """读取净化日志全文（超大时按**字符**保留头尾，标注省略字符数）。

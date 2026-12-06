@@ -23,11 +23,10 @@ def _notice_tag(notice) -> str:
 
 
 async def process_tools_list(limit: int = 10):
-    """列出当前会话的托管进程，每行：编号、状态、退出码、运行时长、命令摘要。
-    已注册通知的运行中进程带 🔔 标记。
+    """列出本会话托管进程：编号、状态、退出码、时长、命令摘要；运行中已注册通知带 🔔。
 
     Args:
-        limit: 最多列出的进程数，默认 10（新进程在前）；≤0 = 全部列出。
+        limit: 最多条数（新进程在前）；≤0=全部。
     """
     lmt, lerr = parse_int(limit, "limit")
     if lerr:

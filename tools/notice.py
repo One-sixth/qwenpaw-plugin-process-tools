@@ -44,14 +44,12 @@ async def process_tools_notice(
     interval_seconds: int = 0,
     cancel: bool = False,
 ):
-    """注册后台进程的完成/周期通知（进程结束推送状态并唤醒处理）；cancel=True 取消注册并撤回尚未投出的通知。
-⚠️ 通知只在会话空闲（你停止调用工具、回合结束）时投出：连续调工具期间挂起不出现、停手后补发。
-仅运行中进程可注册，已结束→报错并引导 process_tools_check。
+    """注册完成/周期通知并唤醒处理（仅运行中进程可注册，会话空闲时才投递）；cancel=True 取消并撤回待发通知。
 
-Args:
-    process_id: 进程编号：单个（1 / "1" / "#1"）或编号列表（如 [1, 2]），逐个独立校验，任一无效不影响其他编号。
-    interval_seconds: 周期通知间隔秒数。0（默认）=仅完成通知；1~29 非法；≥30 生效（整批共享，长任务推荐 ≥900）。cancel=True 时忽略。
-    cancel: True=取消模式（默认 False=注册/更新通知）。
+    Args:
+        process_id: 单个编号或列表，逐个独立校验。
+        interval_seconds: 周期秒数；0=仅完成通知，1~29 非法，≥30 生效。cancel 时忽略。
+        cancel: True=取消模式。
     """
     nums, err = parse_process_ids(process_id)
     action = "取消通知" if cancel else "注册通知"

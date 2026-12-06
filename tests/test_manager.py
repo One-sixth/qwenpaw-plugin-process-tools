@@ -9,7 +9,6 @@ import pytest
 
 from helpers import py_cmd, run
 from manager import (
-    RING_LIMIT,
     ManagedProcess,
     STATUS_COMPLETED,
     STATUS_FAILED,
@@ -107,7 +106,7 @@ def test_kill_marks_killed():
     run(main())
 
 
-def test_write_stdin_and_read_buffer():
+def test_write_stdin_and_read_output():
     async def main():
         m = get_manager()
         # 注意：cmd.exe 不认单引号，测试代码里不能出现 > < & | 等元字符
@@ -117,15 +116,12 @@ def test_write_stdin_and_read_buffer():
         await asyncio.sleep(0.8)  # 等解释器起来
         err = await mp.write_stdin("ping\n")  # 内核方法不自动补换行（工具层才补）
         assert err is None
-        # 轮询等输出
+        # 轮询等输出：从日志文件读（不再有内存环形缓冲）
         deadline = time.time() + 20
         text = ""
         while time.time() < deadline:
             await asyncio.sleep(0.3)
-            _s, data, nxt = mp.get_buffer(0, RING_LIMIT)
-            from sanitizer import sanitize_full
-
-            text = sanitize_full(data, final=False)
+            text, _next, _total = mp.read_log_from(0, 65536)
             if "ECHO:ping" in text:
                 break
         assert "ECHO:ping" in text
@@ -145,39 +141,28 @@ def test_write_stdin_after_exit_returns_error():
     run(main())
 
 
-def test_ring_buffer_offset_semantics():
-    async def main():
-        m = get_manager()
-        mp = await m.start(py_cmd("print('aaaaaaaa'); print('bbbbbbbb')"))
-        assert await mp.wait(timeout=60) == 0
-        start, data, nxt = mp.get_buffer(0, 1000)
-        assert start == 0 and nxt == mp.total_out
-        assert b"aaaaaaaa" in data and b"bbbbbbbb" in data
-        # 从中间偏移续读
-        _s2, data2, nxt2 = mp.get_buffer(9, 1000)
-        assert data2.startswith(b";") or b"bbbbbbbb" in data2
-        assert nxt2 == mp.total_out
-
-    run(main())
-
-
-def test_ring_buffer_evicts_old():
-    """产出超过 512KB 时旧数据被挤出，dropped_bytes 前进。"""
+def test_read_log_from_char_offset():
+    """字符偏移续读正确（含中文多字节）；三元组 next/total 是字符口径。"""
     async def main():
         m = get_manager()
         mp = await m.start(
-            py_cmd("import sys; sys.stdout.write('x'*(200*1024)); "
-                   "sys.stdout.write('y'*(500*1024))")
+            py_cmd("print('中文abcd'); print('第二行xyz')"), python_utf8=True,
         )
-        assert await mp.wait(timeout=120) == 0
-        assert mp.total_out > RING_LIMIT
-        assert mp.dropped_bytes > 0
-        # 最旧已丢的偏移处读：自动抬到缓冲起点
-        start, data, _nxt = mp.get_buffer(0, 10)
-        assert start >= mp.dropped_bytes
-        assert len(data) == 10
+        assert await mp.wait(timeout=60) == 0
+        text, next_off, total = mp.read_log_from(0, 65536)
+        assert "中文abcd" in text and "第二行xyz" in text
+        assert next_off == total and total == len(text)
+        # 从中间字符偏移续读（切在中文之后）
+        cut = text.index("第二行")
+        rest, nxt2, total2 = mp.read_log_from(cut, 65536)
+        assert rest == text[cut:]
+        assert nxt2 == total2 == total
+        # 超范围偏移收敛到末尾，返回空串
+        empty, nxt3, _ = mp.read_log_from(total + 100, 65536)
+        assert empty == "" and nxt3 == total
 
     run(main())
+
 
 
 def test_session_isolation(monkeypatch):
@@ -592,3 +577,47 @@ def test_emergency_stop_uses_cached_pgid(tmp_dir):
         mp._emergency_stop()
     kp.assert_called_once_with(_FIXED_PGID, _signal.SIGKILL)
     mp._proc.kill.assert_called_once()  # POSIX 兜底仍调（同步版不强求宽限）
+
+
+def test_read_log_from_cross_checkpoints(tmp_dir, monkeypatch):
+    """无状态稀疏索引：跨多个检查点的字符偏移切片与全文切片逐字一致。"""
+    import manager as manager_mod
+
+    monkeypatch.setattr(manager_mod, "READ_INDEX_STEP", 4)
+    log = os.path.join(tmp_dir, "indexed.log")
+    mp = ManagedProcess(7, "index-probe", ("a", "u", "s"), tmp_dir, log)
+    text = "A中B\U0001f600C第二行xyz\n"
+    with open(log, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+    for off in (0, 1, 2, 3, 4, 5, 8, len(text) - 1, len(text) + 10):
+        chunk, nxt, total = mp.read_log_from(off, 3)
+        start = min(off, total)
+        assert chunk == text[start:start + 3]
+        assert nxt == start + len(chunk)
+        assert total == len(text)
+
+    empty_log = os.path.join(tmp_dir, "empty.log")
+    open(empty_log, "w").close()
+    mp2 = ManagedProcess(8, "empty-probe", ("a", "u", "s"), tmp_dir, empty_log)
+    assert mp2.read_log_from(0, 10) == ("", 0, 0)
+
+
+def test_read_log_from_crlf_cookie_and_nonpositive_size(tmp_dir, monkeypatch):
+    """CRLF 后 tell() 是不透明 cookie（可 > sys.maxsize），bisect 必须按字符键。"""
+    import manager as manager_mod
+
+    monkeypatch.setattr(manager_mod, "READ_INDEX_STEP", 4)
+    log = os.path.join(tmp_dir, "crlf.log")
+    mp = ManagedProcess(9, "crlf-probe", ("a", "u", "s"), tmp_dir, log)
+    text = "abc\r\ndef中\r\nghi\r\n"
+    with open(log, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+    for off in (0, 4, 8, 12, len(text)):
+        chunk, nxt, total = mp.read_log_from(off, 3)
+        assert chunk == text[off:off + 3]
+        assert nxt == off + len(chunk)
+        assert total == len(text)
+    assert mp.read_log_from(0, 0) == ("", 0, len(text))
+    assert mp.read_log_from(0, -3) == ("", 0, len(text))

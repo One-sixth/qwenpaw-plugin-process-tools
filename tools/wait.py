@@ -8,21 +8,25 @@ from typing import Optional
 try:
     from ..manager import STATUS_RUNNING, get_manager
     from ..utils import (
+        AGG_SEPARATOR,
         escape_ctrl,
         make_error,
         make_success,
         parse_int,
         parse_process_ids,
+        tail_limit_note,
         truncate_line,
     )
 except ImportError:  # 兼容 pytest 直接以项目根导入
     from manager import STATUS_RUNNING, get_manager
     from utils import (
+        AGG_SEPARATOR,
         escape_ctrl,
         make_error,
         make_success,
         parse_int,
         parse_process_ids,
+        tail_limit_note,
         truncate_line,
     )
 
@@ -32,14 +36,14 @@ logger = logging.getLogger(__name__)
 async def process_tools_wait(
     process_id,
     timeout: int = 60,
-    tail_lines: int = 20,
+    max_output_chars: int = 4096,
 ):
-    """前台等待一个或一批后台进程结束（all 语义：全部结束才返回）。超时只报「仍运行中」，绝不杀进程。已结束进程立即返回终态。
+    """前台等待一批进程结束（all 语义）；超时只报仍运行，绝不杀进程。
 
     Args:
-        process_id: 进程编号：单个（1 / "1" / "#1"）或编号列表（如 [1, 2]），列表时全部结束才返回（all 语义）。
-        timeout: 总等待预算秒数（对整批共享），0 或负数表示一直等到全部结束。超时返回「仍运行中」，进程不受影响，可再次 wait 或挂 process_tools_notice 等异步通知。
-        tail_lines: 每个进程返回的日志尾部行数，默认 20，最大 200；0 = 只回状态行。
+        process_id: 单个编号或列表；列表全结束才返回。
+        timeout: 总预算秒数（整批共享）；≤0=一直等。
+        max_output_chars: 每进程日志末尾字符数；0=只回状态行。
     """
     nums, err = parse_process_ids(process_id)
     if err:
@@ -48,9 +52,10 @@ async def process_tools_wait(
     if terr:
         return make_error("等待进程", terr)
     timeout_s: Optional[float] = float(t) if t and t > 0 else None
-    tl, tlerr = _parse_tail(tail_lines)
-    if tlerr:
-        return make_error("等待进程", tlerr)
+    chars, cerr = parse_int(max_output_chars, "max_output_chars")
+    if cerr:
+        return make_error("等待进程", cerr)
+    chars = max(chars if chars is not None else 4096, 0)
 
     manager = get_manager()
     mps = []
@@ -92,8 +97,9 @@ async def process_tools_wait(
         if len(mps) > 1
         else ""
     )
-    blocks = [_describe(m, tl) for m in mps]
-    return make_success("\n\n".join(x for x in [header] + blocks if x))
+    blocks = [_describe(m, chars) for m in mps]
+    body = AGG_SEPARATOR.join(blocks)
+    return make_success("\n\n".join(x for x in [header, body] if x))
 
 
 async def _await_all(running: list, timeout_s: Optional[float]) -> Optional[float]:
@@ -126,7 +132,7 @@ async def _await_all(running: list, timeout_s: Optional[float]) -> Optional[floa
     return time.time() - t0
 
 
-def _describe(mp, tail_lines: int) -> str:
+def _describe(mp, max_chars: int) -> str:
     """单进程结果块（check 同风格，多进程时作为小节）。"""
     mins, secs = divmod(int(mp.elapsed()), 60)
     code = "" if mp.exit_code is None else f" exit={mp.exit_code}"
@@ -136,17 +142,16 @@ def _describe(mp, tail_lines: int) -> str:
         f"{mins // 60:02d}:{mins % 60:02d}:{secs:02d}  "
         f"$ {escape_ctrl(truncate_line(mp.command, 120))}"
     )
-    if tail_lines <= 0:
-        return head
-    lines, _size = mp.get_log_tail(tail_lines)
-    if not lines:
-        return head + "\n（暂无输出）"
-    return head + "\n————以下为输出末尾————\n" + "\n".join(lines)
-
-
-def _parse_tail(value):
-    tail, err = parse_int(value, "tail_lines")
-    if err:
-        return None, err
-    tail = max(min(tail if tail is not None else 20, 200), 0)
-    return tail, None
+    lost = "\n（日志落盘失败，内容可能缺失）" if mp.log_lost else ""
+    if max_chars <= 0:
+        # 只看状态：纯元数据，正文与残段都不输出。
+        return head + lost
+    # 内容 = 内存日志（落盘正文 + 未换行可变段）末尾 max_chars 字符，不分开显示。
+    body, total = mp.get_mem_log_tail_chars(max_chars)
+    if not body:
+        return head + lost + "\n（暂无输出）"
+    note = tail_limit_note(total, min(len(body), max_chars))
+    return (
+        head + lost + (f"\n{note}" if note else "")
+        + "\n————stdout/stderr————\n" + body
+    )

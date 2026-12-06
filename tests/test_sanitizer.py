@@ -1,7 +1,14 @@
 # -*- coding: utf-8 -*-
 """sanitizer 单测。"""
 
-from sanitizer import Sanitizer, apply_backspace, collapse_cr, sanitize_full, strip_ansi
+from sanitizer import (
+    Sanitizer,
+    apply_backspace,
+    collapse_cr,
+    pending_display,
+    sanitize_full,
+    strip_ansi,
+)
 
 
 def test_strip_ansi_csi():
@@ -40,6 +47,16 @@ def test_incremental_crlf_across_chunks():
     assert out == ""  # 未见 \n，先攒着
     out += s.feed(b"\nnext\n")
     assert out == "hello world\nnext\n"
+    # 末尾连续多个 \r 只留一个给 \n 配对，多余覆写标记不吞行
+    s2 = Sanitizer()
+    assert s2.feed(b"row\r\r") == ""
+    assert s2.feed(b"\nok\n") == "row\nok\n"
+    # 进度条覆写中间 \r 折叠：残段不累积，末尾 \r 留一个给 \n 配对
+    s3 = Sanitizer()
+    for n in (1, 2, 3, 4):
+        s3.feed(f"{n}%\r".encode())
+    assert s3._pending == "4%\r"  # 不是 "1%\r2%\r3%\r4%\r"
+    assert pending_display(s3._pending) == "4%"
 
 
 def test_backspace():

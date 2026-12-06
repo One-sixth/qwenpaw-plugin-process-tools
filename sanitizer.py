@@ -98,13 +98,29 @@ class Sanitizer:
         buf = self._pending + text
         cut = buf.rfind("\n")
         if cut < 0:
-            self._pending = buf
+            self._pending = self._fold_pending_cr(buf)
             return ""
         complete, rest = buf[: cut + 1], buf[cut + 1 :]
-        self._pending = rest
+        self._pending = self._fold_pending_cr(rest)
         complete = strip_ansi(complete)
         complete = collapse_cr(complete)
         return apply_backspace(complete)
+
+    @staticmethod
+    def _fold_pending_cr(buf: str) -> str:
+        """悬空 `\r` 源头折叠：残段只留最后一个 `\r` 之后的内容。
+
+        进度条反复 `\r` 覆写时残段不再越攒越长。**末尾的 `\r` 不折叠**：
+        它可能是 CRLF 被 chunk 边界切开（下个 chunk 以 `\n` 开头拼成行尾），
+        折叠会静默丢掉整行前文。末尾悬空 `\r` 保留给下一段拼接，落盘走
+        collapse_cr 归一，历史无损失。
+        """
+        stripped = buf.rstrip("\r")
+        trailing = buf[len(stripped):]
+        # 中间的 \r 是覆写（只留最后一段）；末尾连续 \r 归为一个留给
+        # 下个 chunk 的 \n 配对，不能丢掉整行前文。
+        seg = stripped.rsplit("\r", 1)[-1] if "\r" in stripped else stripped
+        return seg + ("\r" if trailing else "")
 
     def flush(self) -> str:
         """取走并清空残段（进程退出时调用，保证末尾无 \\n 的输出不落盘丢失）。"""
@@ -131,8 +147,19 @@ def collapse_cr_pending(text: str) -> str:
     return text
 
 
+def pending_display(pending: str) -> str:
+    """克隆残段 + 加 `\\n` + 清洗，作为普通行展示（不动原 pending）。
+
+    等价于 flush() 的净化过程，但不清空原残段——残段是实时快照，
+    后续换行到达后仍会落盘为完整行。返回单行内容（不含末尾 `\\n`）。
+    """
+    if not pending:
+        return ""
+    return apply_backspace(collapse_cr(strip_ansi(pending + "\n"))).rstrip("\n")
+
+
 def sanitize_full(data: bytes, final: bool = True, encoding: str = "utf-8") -> str:
-    """一次性净化整段字节（用于读取环形缓冲/日志等非增量场景）。
+    """一次性净化整段字节（保留供一次性场景/单测用；运行时 read_output 已改读日志文本，不再调用）。
 
     Args:
         data: 原始字节

@@ -23,9 +23,11 @@ def test_exec_foreground_success():
     text = chunk_text(chunk)
     assert "fore-ok" in text
     assert "exit=0" in text
-    # v0.6.6：元信息与程序输出之间有分隔线
-    assert "————以下为stdout/stderr输出————" in text
-    assert text.index("encoding=") < text.index("————以下为stdout/stderr输出————")
+    # 字符尾部语义：元信息与程序输出之间有分隔线
+    assert "————stdout/stderr————" in text
+    assert text.index("encoding=") < text.index("————stdout/stderr————")
+    # 短输出（未超长）：正常结束分支不显示路径（条件显示，省 token）
+    assert "日志：" not in text
 
 
 def test_exec_foreground_empty_output():
@@ -37,11 +39,7 @@ def test_exec_foreground_empty_output():
     assert "以下为" not in text
 
 def test_exec_foreground_truncated_hint_has_line_anchor():
-    """期望值用独立常量，不用被测表达式自证。
-
-    3 行各 20 字符 + 2 个换行：前 50 字符覆盖 2 整行 + 第 3 行前 8 字符，
-    所以续读起点固定为第 3 行、总行数固定为 3。
-    """
+    """超长输出：取末尾 50 字 + 括号提示在分隔线上方，无 TRUNCATED 标记。"""
     chunk = run(process_tools_exec(
         py_cmd("print('a'*20); print('b'*20); print('c'*20)"),
         max_output_chars=50,
@@ -50,14 +48,15 @@ def test_exec_foreground_truncated_hint_has_line_anchor():
     assert not is_error(chunk)
     text = chunk_text(chunk)
 
-    mp = get_manager().get(1)
-    assert mp is not None
-
-    assert "输出超出 50 字符，超出部分截断" in text
-    assert "第 3 行开始读取" in text      # 独立常量，不从 shown 反推
-    assert "共 3 行" in text              # 独立常量，不重跑 count_log_lines
-    assert f"完整日志路径：{mp.log_path}" in text
-    assert text.index("————以下为stdout/stderr输出————") < text.index("<<<TRUNCATED>>>")
+    # 独立常量断言：提示固定文案 + 取末尾（末尾的 ccc 完整保留）；不用被测表达式自证
+    assert "日志共 63 字符，以下只输出末尾 50 字符" in text
+    assert "若要读取更早的数据，请用 communicate read_output 从左读" in text
+    assert "日志：" not in text  # exec 超长也不给路径（新方案：路径仅 check）
+    tail_part = text.split("————stdout/stderr————", 1)[1]
+    assert "cccccccccccccccccccc" in tail_part  # 末尾整行完整
+    assert tail_part.count("c") == 20 and tail_part.count("a") < 20  # 开头被裁掉一部分
+    assert "TRUNCATED" not in text
+    assert text.index("若要读取更早的数据") < text.index("————stdout/stderr————")
 
 
 
@@ -74,21 +73,51 @@ def test_exec_foreground_timeout_backgrounds():
         )
         assert not is_error(chunk)  # 破坏性变更：不再是 error
         text = chunk_text(chunk)
-        assert "超时" in text
-        assert "留在后台" in text
-        assert "已被终止" not in text
+        lines = text.split("\n")
+        assert "前台等待 1 秒超时 → 后台继续运行" in lines[0], "极简首行 + 箭头语义"
+        assert "已被终止" not in text and "TRUNCATED" not in text
+        # 短输出（未超长）：不显示路径（条件显示，省 token）
+        assert "日志：" not in text
+        # 引导行用简称，且全部插件文本在分隔线之前（输出段只放程序输出）
+        guide = "可以 wait 等待、communicate 管理、notice 挂完成通知"
+        assert guide in lines, f"引导行精确匹配：{lines}"
+        assert "————stdout/stderr————" in text
+        assert "slow-start" in text
+        assert text.index(guide) < text.index("————stdout/stderr————")
         mps = [p for p in get_manager().list_session() if p.status != "killed"]
         assert mps, "超时后应有存活的后台进程（未被杀）"
         assert not mps[-1]._killed_by_us, "超时路径绝不能主动 kill 进程"
-        # 插件文本（后续操作建议）全部在元信息区，输出段只放程序输出
-        assert "process_tools_check" in text
-        assert "————以下为输出末尾————" in text
-        assert "slow-start" in text
-        assert text.index("process_tools_check") < text.index("————以下为输出末尾————")
-        # 插件元信息（后续操作建议）必须在分隔线之前，程序输出在其后
-        assert text.index("process_tools_communicate") < text.index("————以下为输出末尾————")
 
     run(main())
+
+
+
+def test_exec_foreground_timeout_truncation_takes_tail():
+    """0.8.0 超时分支超字数：真正倒取末尾 N 字，无截断标记、提示只在超字数时出现。"""
+    async def main():
+        chunk = await process_tools_exec(
+            py_cmd("print('HEAD_UNIQUE_'*10); print('.'*30); print('TAIL_MARKER'); import time; time.sleep(300)"),
+            timeout=1, max_output_chars=40,
+        )
+        assert not is_error(chunk)
+        # 存活/_killed_by_us 证据必须在 run() 收尾 shutdown_all 之前取
+        from manager import get_manager
+        mps = [p for p in get_manager().list_session() if p.status != "killed"]
+        assert mps and not mps[-1]._killed_by_us, "超时路径绝不能主动 kill 进程"
+        return chunk_text(chunk)
+
+    text = run(main())
+    # 倒取末尾：TAIL_MARKER 在显示的输出里，HEAD 开头已被丢弃
+    assert "TAIL_MARKER" in text
+    assert text.index("TAIL_MARKER") < text.index("————stdout/stderr————") + 200
+    tail_part = text.split("————stdout/stderr————", 1)[1]
+    assert "HEAD_UNIQUE" not in tail_part, "取的是末尾，不应残留开头内容"
+    # 截断提示只在超字数时出现，且在分隔线之前；无 <<<TRUNCATED>>> 标记
+    assert "以下只输出末尾 40 字符" in text
+    assert "若要读取更早的数据，请用 communicate read_output 从左读" in text
+    assert "日志：" not in text, "exec 超时超长也不给路径（路径仅 check）"
+    assert "TRUNCATED" not in tail_part, "输出段无截断标记（命令行自身的 120 字截断不算）"
+    assert text.index("若要读取更早的数据") < text.index("————stdout/stderr————")
 
 
 def test_exec_foreground_timeout_empty_output():
@@ -99,9 +128,10 @@ def test_exec_foreground_timeout_empty_output():
         )
         assert not is_error(chunk)
         text = chunk_text(chunk)
-        assert "留在后台" in text
+        assert "前台等待 1 秒超时 → 后台继续运行" in text.split("\n")[0]
         assert "（无输出）" in text
         assert "以下为" not in text
+        assert "可以 wait 等待、communicate 管理、notice 挂完成通知" in text
 
     run(main())
 
@@ -135,11 +165,13 @@ def test_exec_background_then_list_check():
         listed = chunk_text(await process_tools_list())
         assert "#1 [completed" in listed
 
-        checked = chunk_text(await process_tools_check(1, tail_lines=5))
+        checked = chunk_text(await process_tools_check(1, max_output_chars=4096))
         assert "bg-line2" in checked
         assert "exit=0" in checked
         # v0.6.7：输出段融合式分隔线（check 同款）
-        assert "————以下为输出末尾————" in checked
+        assert "————stdout/stderr————" in checked
+        # 新方案：check 无条件显示路径（短输出也给）
+        assert "日志：" in checked
 
     run(main())
 
@@ -183,14 +215,15 @@ def test_communicate_write_read_sigkill():
         while time.time() < deadline:
             await asyncio.sleep(0.3)
             r = await process_tools_communicate(
-                1, "read_stdout", read_offset=offset,
+                1, "read_output", read_offset=offset,
             )
             seen = chunk_text(r)
             if "ECHO:hello" in seen:
                 break
         assert "ECHO:hello" in seen
-        # v0.6.7：read_stdout 融合式分隔线（偏移量语义在分隔线行内）
-        assert "————以下为净化输出" in seen
+        # read_output 开头定位行 + 上下两条分隔线
+        assert seen.count("————————") == 2
+        assert "当前正在阅读" in seen
 
         k = await process_tools_communicate(1, "send_sigkill")
         assert not is_error(k)

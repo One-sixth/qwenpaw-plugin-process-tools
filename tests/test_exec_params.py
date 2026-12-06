@@ -291,7 +291,7 @@ def test_mojibake_hint_shown_on_decode_failure():
     text = _text(chunk)
     assert "\ufffd" in text
     assert "patch_win_py_utf8=true" in text
-    sep = "————以下为stdout/stderr输出————"
+    sep = "————stdout/stderr————"
     assert text.index("疑似发现乱码") < text.index(sep)
 
 
@@ -338,7 +338,7 @@ def test_stdin_encoding_roundtrip_gbk():
         )
         await process_tools_communicate(1, "write_stdin", text="中文测试")
         await asyncio.sleep(1.0)
-        return await process_tools_communicate(1, "read_stdout")
+        return await process_tools_communicate(1, "read_output")
 
     text = _text(run(_t()))
     assert "GOT:中文测试" in text
@@ -361,7 +361,7 @@ def test_stdin_patch_utf8_roundtrip_emoji():
         )
         await process_tools_communicate(1, "write_stdin", text="中文测试😀")
         await asyncio.sleep(1.0)
-        return await process_tools_communicate(1, "read_stdout")
+        return await process_tools_communicate(1, "read_output")
 
     text = _text(run(_t()))
     assert "GOT:中文测试😀" in text
@@ -624,7 +624,7 @@ def test_write_stdin_warns_when_codec_lossy():
             assert "无法用 gbk 编码" in out, out
             assert "已替换为" in out, out
             # 作者定稿：只报事实——不附「改用 patch_win_py_utf8 / 换 codec」建议，
-            # 也不再带「未回显，可用 read_stdout 查看响应」
+            # 也不再带「未回显，可用 read_output 查看响应」
             assert "patch_win_py_utf8" not in out, out
             assert "换 codec" not in out, out
             assert "未回显" not in out, out
