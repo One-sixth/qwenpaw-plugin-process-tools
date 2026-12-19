@@ -5,8 +5,9 @@
  * workspace 全局 last_run_at（跨会话漂移）导致重复刷 / 丢补刷。新方案
  * 用「进程通知气泡到达」当作「有事发生」的明确事件信号：
  *
- *  1. 每 1s 读宿主非消费气泡端点 GET /console/push-messages（不带
- *     session_id → get_recent 只读，不与宿主消费型 take() 抢）。
+ *  1. 每 6s 读宿主非消费气泡端点 GET /console/push-messages（不带
+ *     session_id → get_recent 只读，不与宿主消费型 take() 抢）；页面切到
+ *     后台时停轮询，回前台立即补探一次（后台零请求）。
  *  2. 气泡文本格式（后端 _push_bubble）：首行状态 + chat_id=<真 chat UUID>。
  *     解析 chat_id，非当前会话略过。
  *  3. T1：A1=前端活跃（发送按钮 loading 类）+ B1=后端活跃（官方
@@ -26,7 +27,7 @@
   // 气泡到达 = 「有事发生」信号 → 只处理命中当前会话的气泡 → T1/T2 判据
   // （3~4s 随机等待）+ reload 前 URL 复核，确保不误刷、不刷错会话。
   // 气泡文本格式（后端 _push_bubble）：固定前缀 + 首行 + chat_id 尾行。
-  var PROBE_INTERVAL_MS = 1000;
+  var PROBE_INTERVAL_MS = 6000; // 气泡在宿主 store 存活 60s，6s 轮询不会漏；后台停轮询
   var BUBBLE_PREFIX = "[进程通知]\n"; // 本插件气泡固定前缀，区分其他程序的通知
   var CHAT_ID_RE = /^chat_id=([0-9a-zA-Z_-]+)$/; // 只匹配尾行整行
   var SEEN_MAX = 500; // >= 宿主 store _MAX_MESSAGES，防裁剪导致重复处理
@@ -176,7 +177,30 @@
     }
   }
 
-  setInterval(probeBubbleOnce, PROBE_INTERVAL_MS);
-  probeBubbleOnce();
+  // 后台休眠：切到别的标签页停轮询（零请求），回前台立即补探一次再恢复定时。
+  var probeTimer = null;
+  function startProbe() {
+    if (probeTimer === null) {
+      probeTimer = setInterval(probeBubbleOnce, PROBE_INTERVAL_MS);
+    }
+  }
+  function stopProbe() {
+    if (probeTimer !== null) {
+      clearInterval(probeTimer);
+      probeTimer = null;
+    }
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      stopProbe();
+    } else {
+      probeBubbleOnce();
+      startProbe();
+    }
+  });
+  if (!document.hidden) {
+    probeBubbleOnce();
+    startProbe();
+  }
 
 })();

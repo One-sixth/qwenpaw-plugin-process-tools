@@ -5,6 +5,9 @@
 ---
 
 ## 当前状态速览
+> - **前端气泡探测降频 + 后台休眠（架构决策，2026-12-20）**：`frontend/index.js` 的 `PROBE_INTERVAL_MS` 1000ms→6000ms，新增 `visibilitychange` 监听（`document.hidden` → `stopProbe()` 清定时器零请求；回前台立即补探一次 + `startProbe()` 恢复），原 `setInterval` 改幂等启停。动机=降低两插件对后端 `/console/push-messages` 的轮询请求量（合计约 2.4/s→0.73/s；宿主自身 2.5s 轮询保留）。**不漏消息的关键**：气泡在宿主 `console_push_store` 存活 60s，6s 轮询在存活窗内有 10 次机会。气泡格式/`chat_id` 反查父会话/T1/T2 判据/两道安全闸/单次闸/去重 key `qptBubbleProbeSeen`/SPA 标记全未动，后端无改动。**已知边界（改动前同样存在）**：气泡产生后页面在后台超过 60s → 气泡被 TTL prune、前端补探拿不到、不触发刷新（通知仍经唤醒通道送达会话）。两路无上下文子代理复审 PASS，实机探针实测前台 0.79/s、后台 65s 仅 0.18/s（21s 大空白）、切回恢复 0.79/s。详见 CHANGELOG 0.9.1 段。
+
+
 - **12-06 后半程（稀疏读 / 体验修复 / 测试并行）**：① 稀疏读：`manager.read_log_from` 每次流式扫描只留稀疏检查点（65536 字符间隔，`字符序号 → tell() 位置令牌`）+ bisect + seek 读目标区间，不全文驻留；32MB 实测 57.8ms / 0.78MB（原全文读 24ms / 128MB）、逐字一致。已加固 CRLF 后 `tell()` 不透明 cookie 哨兵问题（bisect 改显式字符键）与负 `max_chars`；`dist/process-tools-sparse-read.zip` detached 热装 active/enabled。② 实机体验三坑修复：`read_size<=0` 显式报错、超限在定位行注明「因超限已截断到 10000」、`check` 内容改为内存日志（落盘正文 + 未换行残段）拼好后截末尾 N 字符（stdout 分隔线与头部元数据不变；wait/notifier 残段展示不动）；全量 0 failed；后续已打包 `dist/process-tools-experience-fixes.zip`（55 条目）detached 热装 active/enabled 并重测确认新版形态（残段在分隔线内无占位）。③ 测试并行：作者批准后装 pytest-xdist，默认 `D:\Software\miniconda3\envs\qwenpaw\python.exe -m pytest tests -n 4 -q`（约 54s，串行约 175s），`-n 8` 约 50s 收益小；conftest autouse 隔离保证多进程安全。详见今日笔记 ㊲~㊶、知识库《大文件按字符寻址与稀疏索引.md》。
 
 - **12-07 残段并入正文扩展到全部输出工具（已热装验证，未 commit）**：在 check 已用内存日志基础上，把 wait `::_describe`、notifier 完成/周期、exec 超时/前台结束共 5 处由「落盘正文 + 末尾单独一行残段」改为 `get_mem_log_tail_chars`（残段拼进正文截末尾 N），`pending_line` 定义/import/测试全部删除（死代码彻底清零）；check/wait 的 `max_output_chars=0` 分支改**纯元数据**（正文/残段/占位都不输出），各工具原有占位文案（「无输出」/「暂无输出」）与 stdout 分隔线保留。作者三项拍板：保留原文案 / 0 分支 check+wait 同改 / 接受残段无 160 截断与转义（受 max_output_chars 截尾）。加固：`get_mem_log_tail_chars(max_chars<=0)` 显式返回空串（避免 `mem[-0:]` 退化全文，六调用点虽规避 0 仍补防御）。两路无上下文复审：代码路 0 HIGH/1 MEDIUM(已修)/2 LOW；测试路变异全 RED，报 1 HIGH（exec 前台结束零覆盖——抽验确认真实路径 pending 必空、无行为差异，记已知边界）、2 MEDIUM（0 分支正向断言、正文非空+残段拼接顺序——均已补测试）、2 LOW（mock 完成态不可达既存、hint/note 共存低优先）。全量 0 failed、名称扫描全 0；README/CHANGELOG 同步。详见今日笔记 ㊷。
@@ -126,6 +129,8 @@
 | 0.6.7 | 分隔线家族统一：check/wait「输出末尾：」→ `————以下为输出末尾————`；read_stdout → `————以下为净化输出 [start,next) 共 N 字节————`；notifier 完成通知/周期通知文本同款补齐（零上下文复审抓漏） | **融合式**：标签语义合并进分隔线行，一行两用不增行数；偏移量/字节数/滑出提示是续读必需信息，不能因美化丢失；空输出占位与 exec 对齐（周期通知原"占位也套标签"一并修正）。**教训：改返回格式先全仓 grep 拼装点，别只盯 tools/ 主链——notifier 通知文本是独立演化的隐藏成员**；零上下文复审的价值=枚举完备性 |
 | 0.6.8 | exec cwd 语义对齐内核 `get_tool_base_dir`：空串默认值三级回落（project dir→workspace→WORKING_DIR）、相对路径挂第一个项目目录（修旧 abspath 挂宿主 cwd 的 bug）、resolve 丢 to_thread 防网络盘卡事件循环、绝对路径 expanduser+resolve；get_data_dir/清理扫描等内部状态保持 get_workspace_dir 不动 | **对齐≠全盘照抄**：内核 docstring 明确 internal subsystems 禁用 get_tool_base_dir——插件数据跟着 project dir 走会落进用户项目目录且随会话漂移，工具 cwd 与内部状态要分家；wrapper 统一 try-import+回落保住无 qwenpaw 环境（测试/独立运行）；`resolve()` 真实走文件系统，断连映射盘符一碰就是 SMB 超时级阻塞，事件循环上必须丢线程（内核 run_sync_io 同款学费） |
 | 0.7.2 | exec 前台超时消息布局修复：建议文案移元信息区 + 「输出末尾 20 行：」升级分隔线 | 三段式 `format_error` 把建议段永远钉在消息末尾——恰好是程序输出 tail 之后，被误读为程序 stdout（0.1.0 起潜伏，0.6.6/0.6.7 分隔线统一时明确排除超时路径才没被发现）。修复：建议并入 reason（超时说明之后、乱码提示之前）+ 单参透传形式；输出段改 `————以下为输出末尾————`（与 check/wait 同款）；空输出走占位不加分隔线（0.6.6 裁决对齐）。全仓 grep 确认仅此一处违规。强断言钉布局（index 相对位置比较，非弱 in）。三路无上下文复审（代码/文档/回归）全 PASS；**文档路抓出 MEMORY 测试行算术不自洽（「基线外新增 3 条 skip」推不出 261+7），抽验属实后修正**——复审双向价值（既能抓漏也能纠错，自己的结论也要验）又一次实证 |
+> | 0.9.1 | 前端气泡探测降频（1s→6s）+ 后台休眠（`visibilitychange` 停/补探） | 轮询频率 2.4/s→0.73/s；**不漏消息靠宿主 store 60s TTL（6s 轮询有 10 次机会），不靠 run id 去重**；降频若改定时盲猜判据会踩回 0.3.0 连环闪老坑，故 T1/T2 事件驱动判据与两道闸全部保留；已知边界=气泡产生后后台 >60s 被 prune 不刷新（改动前同样存在）；两路子代理复审 PASS + 探针实测（前台 0.79/s、后台 21s 空白） |
+
 
 
 

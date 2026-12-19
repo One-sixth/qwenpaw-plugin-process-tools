@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.1] - 2026-12-20
+
+### Changed
+
+- **前端气泡探测降频 + 后台休眠**：`frontend/index.js` 的 `PROBE_INTERVAL_MS` 由 1000ms 改为 6000ms；气泡在宿主 `console_push_store` 存活 60s，6s 轮询在存活窗内有 10 次机会、不会漏消息。新增 `visibilitychange` 监听——页面切后台（`document.hidden`）`stopProbe()` 清定时器（零请求）、回前台立即补探一次并恢复；原 `setInterval` 改为幂等启停 `startProbe/stopProbe`（反复横跳不重复建定时器、不漏恢复）。两插件合计轮询频率由约 2.4 次/s 降到约 0.73 次/s（宿主自身 2.5s 轮询 0.4 + 两插件各 6s）。
+- **未动部分**：气泡格式 `[进程通知]`、`chat_id` 反查父会话、T1/T2 判据、两道安全闸、`reloadTriggered` 单次闸、sessionStorage 去重 key `qptBubbleProbeSeen`、SPA 标记——全部保留。后端无改动。
+- **验证**：两路无上下文子代理复审（A 代码正确性 / B 运行时契约）均 PASS，无 HIGH/MEDIUM；node 语法检查、双文件 diff 对称、node:vm 定时器启停推演通过。实机：进程 #14/#15 完成通知投递成功；internal-debug 探针实测前台约 0.79 次/s、后台 65s 内仅 0.18 次/s（出现 21s 大空白）、切回前台恢复 0.79 次/s。
+- **已知边界**：气泡产生后页面在后台超过 60s，气泡被 TTL prune、前端补探拿不到、不触发刷新（通知仍经唤醒通道送达会话）——改动前同样存在，非本次引入。
+
+
+
 ## [0.9.0] - 2026-12-07
 
 > ⚠️ **破坏性 API 变更**：`read_stdout` → `read_output`、`read_offset` 由**字节**偏移改为**字符**偏移、`max_bytes` → **`read_size`**（曾短暂命名 `max_chars`，已定稿为 `read_size`）；**不保留旧别名**，依赖旧接口的外部脚本会失效。越界 `read_offset` 截断到 N->N、不报错。
