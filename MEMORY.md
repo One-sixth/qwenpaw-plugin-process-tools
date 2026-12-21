@@ -49,6 +49,8 @@
   - 安装：`qwenpaw plugin install <zip> --force`（QwenPaw 运行时经 API 立即生效，无需重启）
   - 未 commit 变更需手动追加到打包列表（git ls-files 只含已跟踪文件）
   - 装机目录变干净拷贝（.git 消失），不再做 git 操作
+- **打包必须保留目录层级**：用 Python zipfile 按 `git ls-files -z` 相对路径写（正斜杠、无顶层目录）；`Compress-Archive` 会把子目录拍平到 zip 根、同名 `__init__.py` casefold 重名 → 宿主 Zip Slip 拒装（报 "unsafe plugin archive path"）。
+
 - **⚠️ DEPENDENCY_ORIGIN_INVALID 根因（2026-11-16 实测）**：手动同步文件到装机目录（如 plugin.json version 变化）导致磁盘与宿主内存注册快照不一致 → QwenPaw 2.3.0b2 热装 reload 路径 `_read_source_identity` manifest 比对拒绝。**规则：不再手动同步文件到装机目录，一律走 zip 热装**。重启 QwenPaw 可临时解决（内存快照从磁盘重建）。
 - **⚠️ 热加载不刷新已运行会话**：热装替换宿主模块，但当前会话工具绑定是启动时快照——改完工具行为后当前会话调工具仍返回旧结果，需新开会话（或重启）才用上新版。
 - 历史：0.4.4-0.6.8 为 git 工作树方式（装机目录是工作树，严禁 qwenpaw plugin install）；0.6.9 起切换 zip 热装。
@@ -129,7 +131,7 @@
 | 0.6.7 | 分隔线家族统一：check/wait「输出末尾：」→ `————以下为输出末尾————`；read_stdout → `————以下为净化输出 [start,next) 共 N 字节————`；notifier 完成通知/周期通知文本同款补齐（零上下文复审抓漏） | **融合式**：标签语义合并进分隔线行，一行两用不增行数；偏移量/字节数/滑出提示是续读必需信息，不能因美化丢失；空输出占位与 exec 对齐（周期通知原"占位也套标签"一并修正）。**教训：改返回格式先全仓 grep 拼装点，别只盯 tools/ 主链——notifier 通知文本是独立演化的隐藏成员**；零上下文复审的价值=枚举完备性 |
 | 0.6.8 | exec cwd 语义对齐内核 `get_tool_base_dir`：空串默认值三级回落（project dir→workspace→WORKING_DIR）、相对路径挂第一个项目目录（修旧 abspath 挂宿主 cwd 的 bug）、resolve 丢 to_thread 防网络盘卡事件循环、绝对路径 expanduser+resolve；get_data_dir/清理扫描等内部状态保持 get_workspace_dir 不动 | **对齐≠全盘照抄**：内核 docstring 明确 internal subsystems 禁用 get_tool_base_dir——插件数据跟着 project dir 走会落进用户项目目录且随会话漂移，工具 cwd 与内部状态要分家；wrapper 统一 try-import+回落保住无 qwenpaw 环境（测试/独立运行）；`resolve()` 真实走文件系统，断连映射盘符一碰就是 SMB 超时级阻塞，事件循环上必须丢线程（内核 run_sync_io 同款学费） |
 | 0.7.2 | exec 前台超时消息布局修复：建议文案移元信息区 + 「输出末尾 20 行：」升级分隔线 | 三段式 `format_error` 把建议段永远钉在消息末尾——恰好是程序输出 tail 之后，被误读为程序 stdout（0.1.0 起潜伏，0.6.6/0.6.7 分隔线统一时明确排除超时路径才没被发现）。修复：建议并入 reason（超时说明之后、乱码提示之前）+ 单参透传形式；输出段改 `————以下为输出末尾————`（与 check/wait 同款）；空输出走占位不加分隔线（0.6.6 裁决对齐）。全仓 grep 确认仅此一处违规。强断言钉布局（index 相对位置比较，非弱 in）。三路无上下文复审（代码/文档/回归）全 PASS；**文档路抓出 MEMORY 测试行算术不自洽（「基线外新增 3 条 skip」推不出 261+7），抽验属实后修正**——复审双向价值（既能抓漏也能纠错，自己的结论也要验）又一次实证 |
-> | 0.9.1 | 前端气泡探测降频（1s→6s）+ 后台休眠（`visibilitychange` 停/补探） | 轮询频率 2.4/s→0.73/s；**不漏消息靠宿主 store 60s TTL（6s 轮询有 10 次机会），不靠 run id 去重**；降频若改定时盲猜判据会踩回 0.3.0 连环闪老坑，故 T1/T2 事件驱动判据与两道闸全部保留；已知边界=气泡产生后后台 >60s 被 prune 不刷新（改动前同样存在）；两路子代理复审 PASS + 探针实测（前台 0.79/s、后台 21s 空白） |
+| 0.9.1 | 前端气泡探测降频（1s→6s）+ 后台休眠（`visibilitychange` 停/补探） | 轮询频率 2.4/s→0.73/s；**不漏消息靠宿主 store 60s TTL（6s 轮询有 10 次机会），不靠 run id 去重**；降频若改定时盲猜判据会踩回 0.3.0 连环闪老坑，故 T1/T2 事件驱动判据与两道闸全部保留；已知边界=气泡产生后后台 >60s 被 prune 不刷新（改动前同样存在）；两路子代理复审 PASS + 探针实测（前台 0.79/s、后台 21s 空白） |
 
 
 

@@ -63,6 +63,7 @@ logger = logging.getLogger(__name__)
 # ── 常量 ──────────────────────────────────────────────────
 
 READ_CHUNK = 4096
+RC_POLL_INTERVAL = 0.02  # 终态轮询间隔（秒）：只认 returncode，不等管道 EOF
 READ_INDEX_STEP = 65536  # 无状态流式扫描的检查点间隔（字符）
 KILL_GRACE_SECONDS = 3.0
 LOG_KEEP_DAYS = 30
@@ -232,7 +233,8 @@ class ManagedProcess:
             self._pgid = self._proc.pid  # start_new_session=True → pgid == pid
         self._exit_future = asyncio.get_running_loop().create_future()
         self._reader_task = asyncio.create_task(self._read_loop())
-        self._monitor_task = asyncio.create_task(self._monitor())
+        self._reader_task.add_done_callback(self._on_reader_done)
+        self._monitor_task = asyncio.create_task(self._watch_exit())
 
     def _write_log(self, text: str) -> None:
         """S1 修复：日志写失败降级为丢段 + 告警，reader 绝不能因此死亡。"""
@@ -252,7 +254,7 @@ class ManagedProcess:
     async def _read_loop(self) -> None:
         """唯一读取任务：拉干 stdout，喂净化日志。
 
-        读管道本身的异常上抛（交给 _monitor 兜底杀进程）；
+        读管道本身的异常上抛（由 _on_reader_done 回调兜底杀进程）；
         日志写异常在 _write_log 内部消化，不会杀死 reader。
         """
         assert self._proc is not None and self._proc.stdout is not None
@@ -266,36 +268,33 @@ class ManagedProcess:
         rest = self._sanitizer.flush()
         if rest:
             self._write_log(rest)
+    async def _watch_exit(self) -> None:
+        """终态只由 proc.returncode 驱动：进程真退出才发布，绝不因管道未关而谎报。
 
-    async def _monitor(self) -> None:
-        """退出监控：等 reader 收尾 → 取退出码 → 置状态 → 触发监听。"""
+        与 reader 完全解耦——reader 可能因孙进程持有 stdout 写端而迟迟读不到
+        EOF，但 returncode 在主进程退出瞬间就由 _process_exited 置位。
+        终态发布后按作者裁决 cancel reader + 关读端，不再抽孙进程残留输出。
+        """
         assert self._proc is not None
         try:
-            if self._reader_task:
-                await self._reader_task
-            self.exit_code = await self._proc.wait()
+            while self._proc.returncode is None:
+                await asyncio.sleep(RC_POLL_INTERVAL)
+            self.exit_code = self._proc.returncode
         except asyncio.CancelledError:
-            # 被取消（测试收尾/应用关闭）：同步尽力终止子进程，然后
-            # 必须重新上抛——吞掉取消再 await 会让 _cancel_all_tasks
-            # 永久死等（取消不会重发），这是本套件最硬的一条纪律。
+            # 应用关闭/测试收尾：同步尽力终止子进程，然后必须重新上抛——
+            # 吞掉取消再 await 会让 _cancel_all_tasks 永久死等（取消不会重发），
+            # 这是本套件最硬的一条纪律。全同步、无 await 窗口：二次 cancel
+            # 也不会跳过清理或丢终态。
             self._emergency_stop()
-            self._close_log()
+            self._drop_reader()
             raise
         except Exception as e:  # noqa: BLE001
-            # S1 修复：reader 死亡（读管道异常）等故障不能谎报结束——
-            # 子进程可能还活着。先同步终止（防管道满挂死/防孤儿），
-            # 再取真实退出码，状态按 killed 语义走。
-            logger.warning("proc #%d monitor 异常，终止子进程：%s", self.num, e)
-            self._killed_by_us = True
+            # 意外异常：不发布终态（进程可能还活着），保持 running 让
+            # shutdown_all() 仍有机会杀它，绝不谎报 finished 留孤儿。
+            logger.warning("proc #%d watch_exit 异常：%s", self.num, e)
             self._emergency_stop()
-            try:
-                self.exit_code = await asyncio.wait_for(
-                    self._proc.wait(), KILL_GRACE_SECONDS + 2.0,
-                )
-            except Exception:  # noqa: BLE001
-                self.exit_code = self._proc.returncode
-        finally:
-            self._close_log()
+            self._drop_reader()
+            raise
 
         self.finished_at = time.time()
         self.status = status_for_exit(self.exit_code, self._killed_by_us)
@@ -309,6 +308,50 @@ class ManagedProcess:
                 asyncio.create_task(listener(self, "exit"))
             except Exception as e:  # noqa: BLE001
                 logger.warning("proc #%d listener error: %s", self.num, e)
+        # 终态已发布、等待方已拿到结果；同步关管道，不阻塞任何人。
+        self._drop_reader()
+
+    def _drop_reader(self) -> None:
+        """目标进程已退出/被杀：cancel reader 并关闭 stdout 读端（全同步）。
+
+        孙进程若仍持有写端，之后写入会收到 EPIPE / SIGPIPE 而退出——作者裁决
+        不关心。仅 reader.cancel() 不够：它不触发 asyncio transport 的
+        connection_lost，必须显式 close transport 才真正释放管道 FD，
+        不让 reader 挂在已弃用的管道上。
+        """
+        r = self._reader_task
+        if r is not None and not r.done():
+            r.cancel()
+        proc = self._proc
+        if proc is not None and proc.stdout is not None:
+            transport = getattr(proc.stdout, "_transport", None)
+            if transport is not None:
+                transport.close()
+        self._close_log()
+
+    def _on_reader_done(self, task: asyncio.Task) -> None:
+        """reader 结束回调：终态未发布时的异常才杀进程（S1），并关日志句柄。"""
+        if task.cancelled():
+            self._close_log()
+            return
+        exc = None
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            pass
+        # 用 returncode 而非 _exit_future.done() 作守卫：后者在 returncode
+        # 置位与终态发布之间有 ≤RC_POLL_INTERVAL 的窗口，reader 若在窗口内
+        # 异常会把 rc=0 的正常退出误标 killed。进程已退出就不需要再杀。
+        exited = self._proc is not None and self._proc.returncode is not None
+        if exc is not None and not exited:
+            # 进程还活着时 reader 死亡说明可能故障，必须同步终止、绝不谎报
+            # 成功；returncode 若因此置位，_watch_exit 按 killed 映射。
+            # 进程已退出：异常来自 _drop_reader 关管道，不能再杀 / 改状态。
+            logger.warning("proc #%d reader 异常，终止子进程：%s", self.num, exc)
+            self._killed_by_us = True
+            self._emergency_stop()
+        self._close_log()
+
 
     def _emergency_stop(self) -> None:
         """monitor 被取消时的同步兜底：尽力立刻终止子进程/进程组。"""

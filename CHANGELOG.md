@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.2] - 2026-12-22
+
+### Fixed
+
+- **wait / exec 前台不再卡在 stdout 管道 EOF**：`manager.py` 的终态发布由「等 reader 读完管道 + `proc.wait()`」改为独立任务轮询 `proc.returncode`（新增 `RC_POLL_INTERVAL=0.02`）。孙进程继承 stdout 写端时，主进程退出后 `wait` / 前台 `exec` / 完成通知亚秒级返回（Windows 实测 0.079s、WSL 0.041s，原为等到孙进程退出或 3s 超时转后台），`check` 不再长时间误报 `running`。根因：CPython asyncio `Process.wait()` 除 waitpid 外还要等所有管道 `disconnected`，而 `_process_exited` 置 `proc.returncode` 不受管道影响。
+  - **S1 不回退**：reader 异常改由 `_reader_task` 的 `_on_reader_done` 回调处理——同步杀进程、状态按 `killed` 映射；杀失败时 returncode 不置位、状态保持 `running`，`shutdown_all()` 仍能杀，不产生孤儿。
+  - 移除所有 `wait_for` 超时兜底：历史方案会把仍活着的进程标成 `failed`，逃过只杀 `running` 的 `shutdown_all()` 形成孤儿。
+  - **目标进程退出后 cancel reader 并显式关闭 stdout 读端**（`_drop_reader()`）：`reader.cancel()` 不会触发 asyncio transport 的 `connection_lost`，必须再 `proc.stdout._transport.close()` 才真正释放管道 FD；孙进程若因此收到 EPIPE / SIGPIPE 退出，作者裁决不关心。不再抽孙进程残留输出。
+  - `wait()` 共享 `_exit_future` + `shield` 的多等待者安全、`wait` 超时不杀语义均不变。
+- **新增 `tests/test_pipe_drain.py`**：覆盖孙进程持写端亚秒返回、前台 exec、`wait` 工具、drain 窗内输出、活进程不误标终态、reader 异常 S1、二次 cancel 清理、末尾无换行输出。
+- 方案定稿与三轮无上下文复审的纠错记录见 `docs/方案-wait与管道EOF解耦.md`。
+
+
 ## [0.9.1] - 2026-12-20
 
 ### Changed
