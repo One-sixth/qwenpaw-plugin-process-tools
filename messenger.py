@@ -3,7 +3,7 @@
 
 背景（0.4.4 止）：非 console 会话（wecom/dingtalk/feishu/qq…）注册的
 通知完全静默丢失——气泡写 console_push_store 是死信（该 session 无网页
-消费）；/console/chat/task 唤醒被守卫跳过（v0.1.2：三元组错配会凭空
+消费）；/console/chat 唤醒被守卫跳过（v0.1.2：三元组错配会凭空
 造幽灵会话）。方法 1 实测（0.5.0 前调查）：chat/task 的 payload
 ``channel`` 字段可透传真实频道名，三元组全等命中现有会话、agent 正常
 跑——但回复只落 session 文件（stream_one 无频道路由），IM 收不到。

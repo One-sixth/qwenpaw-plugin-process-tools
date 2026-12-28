@@ -331,3 +331,256 @@ def test_notifier_completion_no_path_even_when_truncated(tmp_dir):
     comp = nt.build_completion_text(mp)
     assert "日志：" not in comp, "完成通知不给路径"
     assert "请用 communicate read_output 从左读" in comp, "超长→括号提示指 read_output"
+
+
+# ── A+B：周期通知入队固化快照 + 同进程折叠为最新一条 ──
+
+
+def _fake_mp(num=1, key=("a", "u", "sess-fold"), elapsed=60.0, tail="log-1\n"):
+    """轻量进程替身：可推进 elapsed 与日志尾，验证快照固化时点。"""
+    from types import SimpleNamespace
+
+    state = {"elapsed": elapsed, "tail": tail}
+
+    def get_mem_log_tail_chars(max_chars):
+        return state["tail"][-max_chars:], len(state["tail"])
+
+    mp = SimpleNamespace(
+        num=num, name="", command="python job.py", key=key,
+        status="running", log_lost=False,
+        elapsed=lambda: state["elapsed"],
+        get_mem_log_tail_chars=get_mem_log_tail_chars,
+        add_listener=lambda fn: None,
+    )
+    mp._state = state
+    return mp
+
+
+def test_periodic_snapshot_frozen_at_enqueue(monkeypatch):
+    """方案 A：周期通知入队即固化快照，投递/渲染时刻变化不刷新文本。"""
+    from notifier import Notice
+
+    nt = Notifier()
+    mp = _fake_mp(elapsed=60.0, tail="first-log\n")
+    notice = Notice(process_num=1, session_key=mp.key, interval_seconds=0)
+    captured = []
+
+    async def fake_deliver(self, key, pending, wake_channel="console"):
+        captured.append(pending)
+        mp.status = "completed"  # 首轮后让 _loop 退出，只产一条
+        return "记录"
+
+    monkeypatch.setattr(Notifier, "deliver", fake_deliver)
+
+    async def main():
+        nt._start_periodic(mp, notice)
+        for _ in range(100):
+            if captured:
+                break
+            await asyncio.sleep(0.01)
+        assert captured, "周期循环应入队一条"
+        await asyncio.wait_for(notice.periodic_task, 1.0)
+
+    run(main())
+    p = captured[0]
+    assert p.kind == "periodic" and p.notice is notice and p.mp is mp
+    assert p.text is not None and "已运行 1m00s" in p.text
+    assert "first-log" in p.text
+    # 入队后进程继续跑、日志变化：render 仍返回入队时固化的快照
+    mp._state["elapsed"] = 600.0
+    mp._state["tail"] = "second-log\n"
+    rendered = p.render(nt)
+    assert rendered == p.text
+    assert "已运行 10m00s" not in rendered and "second-log" not in rendered
+
+
+def test_fold_periodic_keeps_latest_per_process_only():
+    """方案 B：同进程待发周期条目折叠为最新一条；不同进程与完成/直通条目不动。"""
+    from notifier import Notice
+
+    n1 = Notice(process_num=1, session_key=("a", "u", "s"))
+    n2 = Notice(process_num=2, session_key=("a", "u", "s"))
+    p1_old = PendingNotice(notice=n1, kind="periodic", text="p1-A")
+    p2 = PendingNotice(notice=n2, kind="periodic", text="p2-A")
+    p1_new = PendingNotice(notice=n1, kind="periodic", text="p1-B")
+    comp = PendingNotice(notice=n1, kind="completion", text="comp-1")
+    direct = PendingNotice(text="direct")
+
+    kept = Notifier._fold_periodic([p1_old, p2, p1_new, comp, direct])
+    assert kept == [p2, p1_new, comp, direct], (
+        "同进程周期只留最新；其他条目原序保留"
+    )
+
+
+def test_busy_periodic_queue_folds_to_latest_snapshot(monkeypatch):
+    """A+B 联合：长忙等期间多次周期通知只投最新一条固化快照（防 ×N 刷屏）。"""
+    monkeypatch.setattr(notifier_mod, "FLUSH_WINDOW_SECONDS", WINDOW)
+    from notifier import Notice
+
+    nt = Notifier()
+    mp = _fake_mp(elapsed=60.0, tail="log-1\n")
+    notice = Notice(process_num=1, session_key=mp.key, interval_seconds=900)
+    attempts = []
+
+    async def busy_then_ok(self, a, u, s, text):
+        attempts.append(text)
+        return ("busy", "会话忙") if len(attempts) < 4 else ("ok", "")
+
+    monkeypatch.setattr(Notifier, "_wake_once", busy_then_ok)
+    key, acc_key = mp.key, (*mp.key, "console")
+
+    async def main():
+        for i in range(1, 6):
+            mp._state["elapsed"] = i * 60.0
+            mp._state["tail"] = f"log-{i}\n"
+            pending = PendingNotice(
+                notice=notice, mp=mp, kind="periodic",
+                text=nt.build_periodic_text(mp),
+            )
+            await nt.deliver(key, pending)
+            await asyncio.sleep(WINDOW)
+        await wait_done(nt, acc_key)
+
+    run(main())
+    final = attempts[-1]
+    assert "【进程通知聚合" not in final, "同进程周期通知折叠为单条，不出现聚合头"
+    assert "已运行 5m00s" in final and "log-5" in final
+    assert all(f"已运行 {i}m00s" not in final for i in range(1, 5))
+    assert final.count("————stdout/stderr————") == 1
+
+
+def test_folded_periodic_revoked_by_cancel(monkeypatch):
+    """B 不破坏 cancel 闸②：折叠后的同进程周期待发条目可被一次撤回。"""
+    monkeypatch.setattr(notifier_mod, "FLUSH_WINDOW_SECONDS", 1.0)
+    from notifier import Notice
+
+    nt = Notifier()
+    mp = _fake_mp()
+    notice = Notice(process_num=1, session_key=mp.key, interval_seconds=900)
+    key, acc_key = mp.key, (*mp.key, "console")
+
+    async def main():
+        nt.register(mp, notice)
+        for i in range(3):
+            await nt.deliver(
+                key, PendingNotice(notice=notice, mp=mp, kind="periodic", text=f"p{i}")
+            )
+        acc = nt._accumulators[acc_key]
+        assert len(acc.items) == 1, "3 条折叠为 1"
+        assert nt.cancel(key, 1) == 1, "撤回折叠后的待发条目"
+        assert not acc.items
+        task = acc.flusher_task
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        nt._stop_periodic(notice)
+
+    run(main())
+
+
+def test_busy_survivor_folded_with_new_periodic(monkeypatch):
+    """忙等 _deliver_once 期间新周期入队：放回 survivors 时一并折叠。"""
+    monkeypatch.setattr(notifier_mod, "FLUSH_WINDOW_SECONDS", WINDOW)
+    from notifier import Notice
+
+    nt = Notifier()
+    mp = _fake_mp(elapsed=60.0, tail="log-1\n")
+    notice = Notice(process_num=1, session_key=mp.key, interval_seconds=900)
+    attempts = []
+
+    async def busy_with_new_periodic(self, k, text, channel):
+        attempts.append(text)
+        if len(attempts) == 1:
+            mp._state["elapsed"] = 120.0
+            mp._state["tail"] = "log-2\n"
+            await nt.deliver(
+                mp.key, PendingNotice(
+                    notice=notice, mp=mp, kind="periodic",
+                    text=nt.build_periodic_text(mp),
+                ),
+                channel,
+            )
+            return "busy", "会话忙"
+        return "ok", ""
+
+    monkeypatch.setattr(Notifier, "_deliver_once", busy_with_new_periodic)
+    key, acc_key = mp.key, (*mp.key, "console")
+
+    async def main():
+        await nt.deliver(key, PendingNotice(
+            notice=notice, mp=mp, kind="periodic",
+            text=nt.build_periodic_text(mp),
+        ))
+        await wait_done(nt, acc_key)
+
+    run(main())
+    assert "【进程通知聚合" not in attempts[-1], "旧 survivor 与新快照不得共存"
+    assert "已运行 2m00s" in attempts[-1] and "log-2" in attempts[-1]
+    assert "已运行 1m00s" not in attempts[-1] and "log-1" not in attempts[-1]
+
+
+def test_periodic_snapshot_io_error_keeps_task_alive(monkeypatch):
+    """A 的 I/O 失败按 tick 隔离：单轮读日志异常不杀死周期任务。"""
+    from notifier import Notice
+
+    nt = Notifier()
+    mp = _fake_mp(elapsed=60.0)
+    notice = Notice(process_num=1, session_key=mp.key, interval_seconds=0)
+    captured = []
+
+    async def fake_deliver(self, key, pending, wake_channel="console"):
+        captured.append(pending)
+        return "记录"
+
+    monkeypatch.setattr(Notifier, "deliver", fake_deliver)
+    orig = mp.get_mem_log_tail_chars
+    calls = [0]
+
+    def flaky_tail(max_chars):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise OSError("log file vanished / locked")
+        return orig(max_chars)
+
+    mp.get_mem_log_tail_chars = flaky_tail
+
+    async def main():
+        nt._start_periodic(mp, notice)
+        for _ in range(200):
+            if captured or notice.periodic_task.done():
+                break
+            await asyncio.sleep(0.01)
+        assert not notice.periodic_task.done(), "单轮 I/O 异常不得终止周期任务"
+        assert captured, "下一轮应成功入队"
+        notice.periodic_task.cancel()
+        await asyncio.gather(notice.periodic_task, return_exceptions=True)
+
+    run(main())
+    assert calls[0] >= 2
+
+
+def test_deliver_folds_periodic_at_enqueue(monkeypatch):
+    """B 接入点有牙：连续 deliver 同进程周期通知，累积器只留最新一条。"""
+    monkeypatch.setattr(notifier_mod, "FLUSH_WINDOW_SECONDS", 1.0)
+    from notifier import Notice
+
+    nt = Notifier()
+    mp = _fake_mp()
+    notice = Notice(process_num=1, session_key=mp.key, interval_seconds=900)
+    key, acc_key = mp.key, (*mp.key, "console")
+
+    async def main():
+        nt.register(mp, notice)
+        for i in range(2):
+            await nt.deliver(
+                key, PendingNotice(notice=notice, mp=mp, kind="periodic", text=f"p{i}")
+            )
+        acc = nt._accumulators[acc_key]
+        assert len(acc.items) == 1 and acc.items[0].text == "p1"
+        task = acc.flusher_task
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        nt._stop_periodic(notice)
+
+    run(main())

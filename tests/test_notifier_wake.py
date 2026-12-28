@@ -1,15 +1,19 @@
 # -*- coding: utf-8 -*-
 """唤醒投递回归测试（v0.1.2 幽灵会话 bug 钉死）。
 
-背景（实机踩坑）：/console/chat/task 端点用
+背景（实机踩坑）：/console/chat 端点用
 ``(session_id, user_id, channel)`` 三元组**全等**匹配 chat，找不到就
 ``get_or_create_chat`` 静默新建。v0.1.1 的 payload 把 user_id 写死为
 "main"，与 console 会话真实 user_id（如 "default"）错配，导致完成通知
 唤醒投递到一个凭空创建的幽灵 chat，而不是注册通知的原会话。
+2.3.1.post1 起改走 /console/chat（不写 task_store），根除宿主
+``<task-notification>`` 二次回执；HTTP sink 一律用 MockTransport 钉死。
 """
 
 import asyncio
+import json
 
+import httpx
 import pytest
 
 import notifier as notifier_mod
@@ -26,56 +30,89 @@ PendingNotice = notifier_mod.PendingNotice
 # ── 1) payload 保真：真实 user_id/session_id，绝不再写死 "main" ──
 
 
-def test_submit_wake_task_payload_uses_real_user():
+class _SseStream(httpx.SyncByteStream):
+    """httpx SyncByteStream 替身：记录 close 与是否被迭代（不得迭代 SSE）。"""
+
+    def __init__(self, closed: list, iterated: list):
+        self._closed = closed
+        self._iterated = iterated
+
+    def __iter__(self):
+        self._iterated.append(True)
+        yield b'data: {"type": "chunk"}\n\n'
+
+    def close(self):
+        self._closed.append(True)
+
+
+def _install_console_sink(monkeypatch, handler, base="http://127.0.0.1:9"):
+    """把内核 client 指向 MockTransport；返回请求/超时记录。"""
     am = pytest.importorskip(
         "qwenpaw.agents.tools.agent_management",
         reason="唤醒 kit 依赖 QwenPaw 内核",
     )
-    captured = {}
+    calls = {"requests": [], "urls": [], "timeouts": []}
+    monkeypatch.setattr(am, "resolve_agent_api_base_url", lambda: base)
 
-    def fake_submit(base_url, request_payload, to_agent=None, timeout=None,
-                    **kwargs):
-        captured["payload"] = request_payload
-        captured["to_agent"] = to_agent
-        return {"task_id": "task-fake-1"}
+    def wrapped(request: httpx.Request) -> httpx.Response:
+        calls["requests"].append(request)
+        return handler(request)
 
-    monkey = pytest.MonkeyPatch()
-    try:
-        monkey.setattr(am, "submit_agent_chat_task", fake_submit)
-        monkey.setattr(am, "resolve_agent_api_base_url",
-                      lambda: "http://127.0.0.1:9")
-        out = Notifier._submit_wake_task(
-            "agent-A", "user-real", "sess-1", "正文",
-        )
-    finally:
-        monkey.undo()
-    assert out == {"ok": True, "task_id": "task-fake-1"}
-    payload = captured["payload"]
+    monkeypatch.setattr(
+        am, "create_agent_api_client",
+        lambda url: (
+            calls["urls"].append(url) or
+            httpx.Client(
+                base_url=url if url.endswith("/api") else url + "/api",
+                transport=httpx.MockTransport(wrapped),
+            )
+        ),
+    )
+    orig_stream = httpx.Client.stream
+
+    def spy_stream(self, method, url, **kwargs):
+        calls["timeouts"].append(kwargs.get("timeout"))
+        return orig_stream(self, method, url, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "stream", spy_stream)
+    return calls
+
+
+def test_submit_wake_task_payload_uses_real_user(monkeypatch):
+    """payload 三元组与 X-Agent-Id 保真；走 /console/chat，无 task_id。"""
+    payloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/api/console/chat"
+        assert request.headers.get("X-Agent-Id") == "agent-A"
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, content=b"data: ok\n\n")
+
+    calls = _install_console_sink(monkeypatch, handler)
+    out = Notifier._submit_wake_task("agent-A", "user-real", "sess-1", "正文")
+    assert out == {"ok": True}, "不登记 task_store，不再返回 task_id"
+    assert len(payloads) == 1
+    payload = payloads[0]
     assert payload["user_id"] == "user-real", "user_id 必须来自会话真实维度"
     assert payload["user_id"] != "main", "v0.1.1 写死 main 是幽灵会话根因"
     assert payload["session_id"] == "sess-1"
     assert payload["channel"] == "console"
-    assert captured["to_agent"] == "agent-A"
+    assert payload["request_context"] == {"source": "process_tools_notice"}
+    assert len(calls["requests"]) == 1
+    assert calls["urls"][-1] == "http://127.0.0.1:9", "必须用内核解析的 base_url"
 
 
-def test_submit_wake_task_empty_user_falls_back_default():
-    am = pytest.importorskip("qwenpaw.agents.tools.agent_management")
-    captured = {}
+def test_submit_wake_task_empty_user_falls_back_default(monkeypatch):
+    payloads = []
 
-    def fake_submit(base_url, request_payload, to_agent=None, timeout=None,
-                    **kwargs):
-        captured["payload"] = request_payload
-        return {"task_id": "t"}
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, content=b"data: ok\n\n")
 
-    monkey = pytest.MonkeyPatch()
-    try:
-        monkey.setattr(am, "submit_agent_chat_task", fake_submit)
-        monkey.setattr(am, "resolve_agent_api_base_url",
-                      lambda: "http://127.0.0.1:9")
-        Notifier._submit_wake_task("a", "", "s", "正文")
-    finally:
-        monkey.undo()
-    assert captured["payload"]["user_id"] == "default"
+    _install_console_sink(monkeypatch, handler)
+    assert Notifier._submit_wake_task("agent-A", "", "s", "正文") == {"ok": True}
+    assert payloads[0]["user_id"] == "default"
 
 
 # ── 1b) 信使提交（0.5.0 非 console 通道）：payload 保真 + 409/错误映射 ──
@@ -437,3 +474,157 @@ def test_current_channel_fallback_default_console(monkeypatch):
         ac, "get_current_channel", lambda: "dingtalk", raising=True,
     )
     assert utils_mod.current_channel() == "dingtalk"
+
+
+# ── 1c) /console/chat 唤醒 sink 契约（根除 <task-notification> 回执）──
+
+
+def test_submit_wake_task_closes_sse_without_iterating(monkeypatch):
+    """200 立即关 SSE，不迭代事件流；read 超时覆盖响应压缩首包头延迟。"""
+    closed, iterated = [], []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, stream=_SseStream(closed, iterated),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    calls = _install_console_sink(monkeypatch, handler)
+    assert Notifier._submit_wake_task("agent-A", "u", "s", "正文") == {"ok": True}
+    assert iterated == [], "只取状态即关闭，不得迭代 SSE"
+    assert closed == [True], "SSE 流必须关闭归还连接"
+    assert calls["timeouts"] and calls["timeouts"][0].read >= 120
+
+
+def test_submit_wake_task_409_running_vs_deletion(monkeypatch):
+    """409 仅 'already running' 判 busy；删除窗口归 fail 防无限忙等。"""
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        detail = seen.pop(0)
+        return httpx.Response(409, json={"detail": detail})
+
+    calls = _install_console_sink(monkeypatch, handler)
+    seen[:] = ["A task is already running for this chat. Wait for it to finish."]
+    assert Notifier._submit_wake_task("a", "u", "s", "正文") == {"conflict": True}
+    seen[:] = ["Conversation was deleted or deletion needs retry"]
+    out = Notifier._submit_wake_task("a", "u", "s", "正文")
+    assert out["ok"] is False and "409:" in out["error"]
+    assert len(calls["requests"]) == 2
+
+
+def test_submit_wake_task_error_mapping_single_call(monkeypatch):
+    """500 / ReadTimeout / ConnectError 均归 fail，单次 HTTP 调用。"""
+    responses = [
+        lambda r: httpx.Response(500, text="boom"),
+        lambda r: (_ for _ in ()).throw(httpx.ReadTimeout("slow first SSE")),
+        lambda r: (_ for _ in ()).throw(httpx.ConnectError("refused")),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return responses.pop(0)(request)
+
+    calls = _install_console_sink(monkeypatch, handler)
+    for _ in range(3):
+        out = Notifier._submit_wake_task("a", "u", "s", "正文")
+        assert out["ok"] is False and out["error"]
+    assert len(calls["requests"]) == 3, "单次提交只打一次 HTTP"
+
+
+def test_submit_wake_task_kernel_unavailable(monkeypatch):
+    """内核客户端不可用时 fail-closed，不抛异常出来。"""
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules, "qwenpaw.agents.tools.agent_management", None,
+    )
+    out = Notifier._submit_wake_task("a", "u", "s", "正文")
+    assert out["ok"] is False and "内核客户端不可用" in out["error"]
+
+
+def test_wake_once_busy_then_ok_via_http_sink(monkeypatch):
+    """_wake_once 三态由真实 HTTP sink 驱动：busy → ok，非自证。"""
+    details = ["A task is already running for this chat."]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if details:
+            return httpx.Response(409, json={"detail": details.pop(0)})
+        return httpx.Response(200, content=b"data: ok\n\n")
+
+    calls = _install_console_sink(monkeypatch, handler)
+    nt = Notifier()
+    assert run(nt._wake_once("a", "u", "s", "正文"))[0] == "busy"
+    assert run(nt._wake_once("a", "u", "s", "正文"))[0] == "ok"
+    assert len(calls["requests"]) == 2
+
+
+def test_flusher_busy_to_ok_via_http_sink(monkeypatch):
+    """端到端：HTTP 409 忙等期间 0 气泡，200 后发 1 条三行短气泡。"""
+    import sys
+
+    cps = pytest.importorskip("qwenpaw.app.console_push_store")
+    monkeypatch.setattr(notifier_mod, "FLUSH_WINDOW_SECONDS", 0.01)
+    pushed = []
+    resolved = "d1f37ada-d32b-45a0-9d04-a9dcfbdc63f8"
+
+    class _Chat:
+        id = resolved
+
+    class _Match:
+        chat = _Chat()
+
+    async def fake_find(cfg, session_id, agent_id):
+        return [_Match()]
+
+    async def fake_push(session_id, text, *, sticky=False):
+        pushed.append(text)
+
+    resolver_mod = sys.modules.get("qwenpaw.app.chats.resolver")
+    if resolver_mod is None:
+        import qwenpaw.app.chats.resolver as resolver_mod
+    monkeypatch.setattr(resolver_mod, "find_chat_matches", fake_find)
+    monkeypatch.setattr(cps, "append", fake_push)
+    state = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["n"] += 1
+        if state["n"] == 1:
+            return httpx.Response(
+                409, json={"detail": "A task is already running for this chat."},
+            )
+        return httpx.Response(200, content=b"data: ok\n\n")
+
+    calls = _install_console_sink(monkeypatch, handler)
+    nt = Notifier()
+    key = ("agent-A", "user-real", "sess-http")
+    acc_key = (*key, "console")
+
+    async def main():
+        await nt.deliver(key, PendingNotice(text="通知A"), wake_channel="console")
+        for _ in range(400):
+            acc = nt._accumulators[acc_key]
+            assert len(pushed) == 0 or state["n"] > 1, "busy 期间不得发气泡"
+            if not acc.items and (
+                acc.flusher_task is None or acc.flusher_task.done()
+            ):
+                break
+            await asyncio.sleep(0.01)
+
+    run(main())
+    assert len(calls["requests"]) >= 2
+    assert len(pushed) == 1
+    lines = pushed[0].split("\n")
+    assert lines[0] == "[进程通知]"
+    assert lines[1] == "通知A"
+    assert lines[-1] == f"chat_id={resolved}"
+
+
+def test_submit_wake_task_non_json_409_fails(monkeypatch):
+    """非 JSON 409（异常反代/网关）归 fail，不折叠成 busy 无限忙等。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, text="<html>gateway conflict</html>")
+
+    _install_console_sink(monkeypatch, handler)
+    out = Notifier._submit_wake_task("a", "u", "s", "正文")
+    assert out["ok"] is False and "解析失败" in out["error"]

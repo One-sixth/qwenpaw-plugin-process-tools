@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.3] - 2026-12-28
+
+### Fixed
+
+- **周期通知长忙等不再聚合出 N 份同快照（A+B）**：`_start_periodic` 入队时即固化周期快照（时间戳取入队时刻，非投递时刻），并对快照构建的偶发 I/O 异常做 per-tick 隔离（失败跳过本轮、下轮重试，不终止周期任务）；`Notifier._fold_periodic` 按 `notice.process_num` 把同会话同进程待发周期条目折叠为最新一条，接入 `deliver` 入队与 `_flusher` busy 整表替换两处。完成通知、不同进程周期条目与直通条目不受影响，`cancel` 三道闸保持原语义；补回归用例钉死。
+- **根除宿主 `<task-notification>` 二次回执**：唤醒提交由 `POST /console/chat/task` 改为 `POST /console/chat`（经内核 `create_agent_api_client` 归一，拿 200/409 即关闭 SSE、run 在后台继续；不写 `task_store` ⇒ 宿主 2.3.1.post1 不再为唤醒轮注入完成回执）。409 按 detail 三分类（`"already running"` → busy，其余 JSON 409 与非 JSON 409 → fail，防会话删除窗口无限忙等）；`httpx.Timeout(read=120)` 覆盖宿主响应压缩中间件缓存响应头至首个 SSE body 的等待。busy 409、短气泡三行、忙等不发气泡、三元组归属与 `request_context.source` 均不变；已知取舍＝失去 3600s 超时守护与后台任务取消/谱系面。方案与验证清单见 `docs/方案-改用console-chat唤醒根除task-notification回执.md`。
+
+
 ## [0.9.2] - 2026-12-22
 
 ### Fixed

@@ -5,6 +5,9 @@
 ---
 
 ## 当前状态速览
+> - **wait / exec 不再卡在 stdout 管道 EOF（架构决策，作者裁决）**：终态发布从「等 reader 读到管道 EOF + `proc.wait()`」改为独立 `_watch_exit()` 轮询 `proc.returncode`——asyncio `Process.wait()` 除 waitpid 外还要等所有管道 disconnected，孙进程握写端时会卡到它退出；而 `_process_exited` 置 `returncode` 不受管道影响。reader 异常移交 `_on_reader_done` 回调（终态未发布才同步杀进程，S1 不回退）；目标进程退出后 `_drop_reader()` = cancel reader + 显式 `proc.stdout._transport.close()` + 关日志句柄，孙进程残留输出不再入日志（其 EPIPE/SIGPIPE 退出作者裁决不关心）。守卫用 `returncode is not None` 而非 `_exit_future.done()`，消除 rc 置位到终态发布间 ≤轮询间隔的误标窗口。`wait()` 共享 `_exit_future` + shield 与「超时不杀」语义不变；正常管道链不受影响（shell 等所有成员结束才退出，reader 先读到完整 EOF）。三轮无上下文复审：v1/v2 UNSAFE（核心前提错误 / 超时兜底谎报 failed 成孤儿）、v3/v4 SAFE。方案与纠错链见 `docs/方案-wait与管道EOF解耦.md`，回归测试 `tests/test_pipe_drain.py`，机制见知识库《asyncio子进程管道与终态解耦.md》。
+
+
 > - **前端气泡探测降频 + 后台休眠（架构决策，2026-12-20）**：`frontend/index.js` 的 `PROBE_INTERVAL_MS` 1000ms→6000ms，新增 `visibilitychange` 监听（`document.hidden` → `stopProbe()` 清定时器零请求；回前台立即补探一次 + `startProbe()` 恢复），原 `setInterval` 改幂等启停。动机=降低两插件对后端 `/console/push-messages` 的轮询请求量（合计约 2.4/s→0.73/s；宿主自身 2.5s 轮询保留）。**不漏消息的关键**：气泡在宿主 `console_push_store` 存活 60s，6s 轮询在存活窗内有 10 次机会。气泡格式/`chat_id` 反查父会话/T1/T2 判据/两道安全闸/单次闸/去重 key `qptBubbleProbeSeen`/SPA 标记全未动，后端无改动。**已知边界（改动前同样存在）**：气泡产生后页面在后台超过 60s → 气泡被 TTL prune、前端补探拿不到、不触发刷新（通知仍经唤醒通道送达会话）。两路无上下文子代理复审 PASS，实机探针实测前台 0.79/s、后台 65s 仅 0.18/s（21s 大空白）、切回恢复 0.79/s。详见 CHANGELOG 0.9.1 段。
 
 
@@ -60,8 +63,9 @@
 ## 架构决策
 
 - **subprocess + 管道，无 PTY**（跨平台优先）；无前端 xterm 控制台；**零外部 pip 依赖**（纯标准库 + QwenPaw 自带 agentscope/httpx）。
+- **终态发布与 reader 解耦（作者裁决）**：核心不变量=终态只由 `proc.returncode` 驱动，绝不因管道未关 / 等待方超时而谎报终态。reader 故障只在终态未发布时杀进程；关读端只在目标进程退出后。`_exit_future` 共享 + shield 的多等待者安全、`wait` 超时不杀语义不变。详见「当前状态速览」对应条与知识库《asyncio子进程管道与终态解耦.md》。
 - **注册表 key = (agent_id, user_id, session_id)** 三元组；contextvar 由内核 `hooks/request_setup/contextvars_hook.py` 每请求注入，工具内直读 `qwenpaw.app.agent_context`。后台 asyncio.Task 创建时快照 context。
-- **通知双投递**：气泡 `qwenpaw.app.console_push_store.append(session_id, text, sticky=True)`；唤醒 `agents.tools.agent_management.submit_agent_chat_task`（POST /console/chat/task，httpx 放 to_thread）。409 会话忙 → 30s 重试 ×20 上限。**0.4.4 起无开关，气泡+唤醒固定双投递**（wake_agent 参数已删：False 时 agent 行动链断裂，自由度弊大于利）。
+- **通知双投递**：气泡 `qwenpaw.app.console_push_store.append(session_id, text, sticky=True)`；唤醒 `agents.tools.agent_management.create_agent_api_client` POST `/console/chat`（httpx stream 拿 200/409 后即关 SSE，run 在后台继续；不写 task_store ⇒ 根除宿主 2.3.1.post1 的 `<task-notification>` 回执；read timeout 120s 覆盖响应压缩首包头延迟；409 仅 `"already running"` 判 busy → 3s 忙等无上限，其余 409 归 fail）。**0.4.4 起无开关，气泡+唤醒固定双投递**（wake_agent 参数已删：False 时 agent 行动链断裂，自由度弊大于利）。
 - **通知投递时机 = 会话空闲才 flush（行为契约，0.6.5 起写进工具描述）**：通知入队后，agent 连续调工具期间（会话活跃）唤醒端点 409 → flusher 忙等挂起、气泡也不发——**活跃时通知压在队列里不出现，停手/回合结束那一刻才补发**。docstring ⚠️ 行只保留投递时机一句（作者定稿：够用即可）；两条推论留记忆不进描述：①验证「是否投出」勿连续 sleep/轮询等气泡（活跃永远等不到，两次实测误判 E1 的根源），等自己回合结束自然补发；②活跃时 cancel 几乎必中撤回（批次未消费或渲染前被 cancelled 标志过滤），停手超聚合窗口（约 3s）即投出失效。教训：**工具行为中 agent 不可见的时序特性必须前置写进描述**，只记项目记忆对零上下文 agent 无效。
 
 - 导入与 file-tools 同款：相对导入 + try/except ImportError 双模式；schema 唯一来源已是 `schemas.py`（docstring 降级注释）；`make_success/make_error` 统一 SDK `ToolResult`（旧 ToolChunk 已退役，测试 helpers 双兼容）；6 工具全 async。
@@ -88,7 +92,7 @@
 6. 测试 mock 必须逐模块 setattr 覆盖（`from .utils import x` 值绑定，file-tools 同款教训）。
 7. 前台超时后 kill + `wait(timeout=3)` 收尾，否则名额释放有延迟窗口。
 8. **Windows sigint ≠ 优雅中断**：一律 `0xC000013A` 被 OS 硬杀（映射为 `killed`），≈第二档硬杀；优雅退出走 `write_stdin` 约定指令。无控制台宿主里 sigint 静默无效。POSIX 相反：SIGINT 可捕获（Debian 实测 37/37）。
-9. **SIGINT 后状态滞后属有意设计**：孙进程握 stdout 管道时 `_monitor` 先拉干管道（EOF）再取退出码——输出完整性优先；sigkill killpg 连孙杀后回收真实码。已写入 README 已知行为。
+9. **终态只认 `proc.returncode`（作者裁决，取代旧「SIGINT 后状态滞后 / 输出完整性优先」）**：旧的「`_monitor` 先拉干管道再取退出码」已废弃。asyncio `Process.wait()` 除 waitpid 外还要等所有管道 disconnected，孙进程握 stdout 写端时卡到 EOF；`_process_exited` 置 `proc.returncode` 不受管道影响。现由 `_watch_exit` 轮询 returncode 发布终态，主进程退出即返回；reader 异常由 `_on_reader_done` 同步杀进程；目标进程退出后 `_drop_reader` cancel reader + 显式关 stdout transport，孙进程残留输出不再入日志（EPIPE 退出作者裁决不关心）。正常管道链不受影响：shell 等所有成员结束才退出，reader 先读到完整 EOF。详见 `docs/方案-wait与管道EOF解耦.md`。
 10. **编码三坑（0.7.1 定稿）**：① `locale.getpreferredencoding` 会谎报 utf-8（宿主常设 PYTHONUTF8 时）；② `GetConsoleOutputCP` 会被子进程 `chcp` 等操作改写而漂移（本机实测 936→65001），`auto` 的结果因此不稳定——这正是补丁存在的理由，也是「默认 auto」的固有随机性，靠 U+FFFD 提示兜底；③ Python 3.15 管道默认 UTF-8 而 3.13 在中文 Windows 管道默认 GBK，错配时 `errors="replace"` 写进 U+FFFD 不可还原。
 11. **通道双层 JSON 编码**（实链路实测）：工具参数会被通道字符串化成「外围引号+内部转义引号」双层（如 `"[\"35\", \"36\"]"`）——parse_process_ids/parse_env 均以**逐层 json.loads（最多 2 次）+ 病态变体受限兜底**（剥一次仅当剥完能解出目标类型才接受）处理；`""5""` 双层引号仍拒绝。
 12. 已接受不修：半条 OSC/CSI 跨行残留裸 ESC；shutdown 最后一批 exit-listener 投递可能被取消；后台进程永不超时（timeout=0 前台真等，靠 description 提醒）；exec 超时错误分支不带 shell/encoding 行（聚焦超时本身）。
@@ -285,3 +289,4 @@
 - 远期组：PTY 双后端、`qwenpaw:chat-reload` 上游需求、周期通知 token 实测、气泡 60s 过期补偿、run_at workspace 级键漂移、「按 OS PID 操作任意进程」搁置。
 - 多 agent 真机并发隔离未测（单测+子代理双向不可见已过）。
 - 通知投递最终形态（0.6.0 实机闭环）：全部会话统一「聚合器」——3s 窗口聚合一口气投递，忙等无上限（内存态，宿主关/崩即丢）。console=聚合气泡+单唤醒回合（agent 亲验）；非 console=信使回合回复送回 IM（wecom 作者实测）。0.5.1 gate 保留为 API 直调的兜底防并发层。
+- **长忙等 + 周期通知聚合出 N 份同快照（已由 A+B 修复，保留作回归背景）**：busy 重试按设计把 survivors 放回队首并继续累积新周期通知（`test_notifier_aggregate` 钉死），旧实现 `PendingNotice.render()` 对 `kind="periodic"` 延迟到投递时刻才 `build_periodic_text`；会话长时间忙、空闲那一刻一次性渲染全批时，N 条待发周期通知全部取到同一时刻的 `elapsed()` 与日志尾部，产出 `【进程通知聚合 ×N】` 下 N 份逐字节相同文本（实机 ×25：900s 周期、约 6h20m 忙等）。不是重复入队竞态。A+B 落地＝周期通知入队即固化快照（时间戳为入队时刻，非投递时刻）+ 同会话同进程待发周期条目折叠为最新一条（接入 `deliver` 与 busy 整表替换两处）+ 周期快照构建 per-tick I/O 异常隔离；7 条回归用例钉死，未热装。

@@ -118,7 +118,7 @@ def session_key(
 def current_channel() -> str:
     """读当前工具调用上下文的频道名（contextvar），取不到回落 "console"。
 
-    用于唤醒投递的频道守卫：/console/chat/task 只服务 console 会话。
+    用于唤醒投递的频道守卫：/console/chat 只服务 console 会话。
     """
     try:
         from qwenpaw.app.agent_context import get_current_channel

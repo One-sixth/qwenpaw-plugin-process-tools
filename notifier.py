@@ -11,15 +11,17 @@
 - **会话聚合投递**（0.6.0 统一逻辑，0.6.5 swap-and-clear 化）：
   通知不直接投递，以 PendingNotice 对象进入所属会话的**累积器**
   （内存态，仅本进程内有效，宿主关闭/崩溃即丢弃、无恢复），
-  **投递前一刻才渲染文本**（撤回的最小窗口 = 渲染完成到 HTTP 发出）：
+  **完成通知投递前一刻渲染、周期通知入队即固化快照**（A+B：同会话
+  同进程待发周期条目折叠为最新一条；撤回不可及窗口按 kind 分述：
+  完成＝渲染完成→HTTP 发出，周期＝入队快照构建→HTTP 发出）：
     1. 首条通知启动 flusher，睡 ``FLUSH_WINDOW_SECONDS``（3s）聚合
        后续通知；
     2. 窗口到点**原子拿走全部累积并清空队列**（拿走即消费）→ 渲染
        时过滤已取消条目（三道闸之二）→ 空则退出；队列已空，投递
        期间新通知直接入队、不受本批影响；
-    3. 会话忙（console 唤醒 409 / 信使 gate+tracker）→ 渲染存活的
-       条目**放回队首**（保持顺序，已取消/渲染失败的不放回）再等
-       3s **忙等无上限、永不放弃**；
+    3. 会话忙（console 唤醒 409 / 信使 gate+tracker）→ 存活条目与
+       投递期间新到条目**一并折叠后放回队首**（保持顺序，同进程周期
+       只留最新，已取消的不放回）再等 3s **忙等无上限、永不放弃**；
     4. 会话空闲 → 取走批次聚合为一条文本一口气投出；ok/fail 批次
        自然消失（无删除操作）；队列空则 flusher 退出，下条通知懒启动。
   真失败（频道未配置/回合异常）不重试，记日志；busy 是唯一重试态。
@@ -31,8 +33,10 @@ console 会话（双投递）：
   1. 通知气泡：``console_push_store.append(session_id, text, sticky=True)``
      （QwenPaw 前端 2.5s 轮询展示，用户可见）——短气泡三行：`[进程通知]`
      固定前缀 + 通知首行/聚合头 + chat_id；聚合正文只走唤醒 prompt 的 text；
-  2. 唤醒 agent：POST ``/console/chat/task`` 后台任务端点（内核官方
-     kit；忙 409 → flusher 忙等）。**约束**：该端点按 (session_id,
+  2. 唤醒 agent：POST ``/console/chat`` 流式对话端点（内核官方 kit；
+     拿 200/409 后立即关闭 SSE，run 在后台继续，不写 task_store ⇒
+     宿主 2.3.1.post1 不再为唤醒轮注入 ``<task-notification>`` 回执；
+     忙 409 → flusher 忙等）。**约束**：该端点按 (session_id,
      user_id, channel) 三元组**全等**匹配会话、找不到就新建——payload
      必须带 contextvar 真实维度（v0.1.2 幽灵会话教训）。
 
@@ -47,6 +51,8 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
+
+import httpx
 
 if TYPE_CHECKING:  # pragma: no cover
     from .manager import ManagedProcess
@@ -73,7 +79,8 @@ class _NoticeAccumulator:
     """一个会话的通知累积器（key = agent/user/session/channel 四元组）。
 
     仅内存态：宿主关闭/崩溃即丢，无恢复语义（0.6.0 作者拍板）。
-    items 只 append + 头部按已投递数量删除（flusher 单线程操作）。
+    items 入队即折叠同进程周期条目；flusher 按窗口 swap-and-clear
+    原子拿走并清空（单线程操作，无 await 点）。
     """
 
     channel: str = "console"  # 首条通知的频道快照（同 key 恒定）
@@ -88,7 +95,7 @@ class Notice:
     process_num: int
     session_key: tuple
     interval_seconds: int = 0  # 0 = 仅完成通知
-    # 注册时的频道快照（contextvar）：console 走气泡+chat/task 双投递；
+    # 注册时的频道快照（contextvar）：console 走气泡 + /console/chat 流式唤醒双投递；
     # 非 console 走信使路由（messenger.py，0.5.0），频道名即投递目标。
     # 任何一维写死都会造成三元组错配（v0.1.2 教训），必须用真实值。
     wake_channel: str = "console"
@@ -119,11 +126,13 @@ class PendingNotice:
     text: Optional[str] = None  # 直通模式（预渲染文本，优先于延迟渲染）
 
     def render(self, notifier: "Notifier") -> str:
-        """投递前一刻渲染：直通文本原样；否则按 kind 构建最新文本。
+        """直通/已固化文本原样；仅完成通知与兜底分支投递前一刻构建。
 
         完成通知在进程结束后渲染，exit_code/时长/日志尾部已冻结，
-        内容与前置生成一致；周期通知时间戳取投递时刻（更新鲜）。
-        渲染链路全兜底（read_log_tail TOCTOU 已在源头修），不可失败。
+        内容与前置生成一致；周期通知由 _start_periodic 入队时即固化
+        快照（A+B），延迟渲染分支仅作兜底。完成通知渲染的日志读取
+        在 read_log_tail 源头兜底；周期快照构建的偶发 I/O 异常由
+        _start_periodic per-tick 隔离，不终止周期任务。
         """
         if self.text is not None:
             return self.text
@@ -251,7 +260,8 @@ class Notifier:
     ) -> str:
         """通知入队（聚合器统一入口，0.6.5 起收 PendingNotice 对象）。
 
-        通知对象进入所属会话的累积器，由 flusher 聚合投递：首条通知
+        通知对象进入所属会话的累积器，由 flusher 聚合投递：入队即把
+        同会话同进程的待发周期通知折叠为最新一条（A+B）；首条通知
         启动 3s 聚合窗口；窗口到点原子拿走全部累积并清空队列，渲染
         后投递；会话忙则 3s 忙等（**无上限、永不放弃**）。仅内存态：
         宿主关闭/崩溃则未投递通知丢弃，无恢复语义。
@@ -266,7 +276,7 @@ class Notifier:
         if acc is None:
             acc = _NoticeAccumulator(channel=wake_channel)
             self._accumulators[key] = acc
-        acc.items.append(pending)
+        acc.items[:] = self._fold_periodic([*acc.items, pending])
         if acc.flusher_task is None or acc.flusher_task.done():
             acc.flusher_task = asyncio.create_task(self._flusher(key, acc))
         logger.info(
@@ -274,6 +284,27 @@ class Notifier:
             session_id[:30], len(acc.items),
         )
         return f"已入队聚合（会话累积 {len(acc.items)} 条）"
+
+    @staticmethod
+    def _fold_periodic(items: list) -> list:
+        """同会话同进程的待发周期通知只保留最新一条（完成通知不动）。
+
+        周期通知是进度播报，过时的中间快照无价值；忙等期间按固定间隔
+        持续入队会攒出 N 份重复文本。按 notice.process_num 折叠（兼容
+        重复注册重建 Notice 对象）；直通条目（notice=None）不参与折叠。
+        各进程保留最新一条，按其在输入中最后一次出现的顺序排列。
+        """
+        seen = set()
+        kept = []
+        for p in reversed(items):
+            if p.kind == "periodic" and p.notice is not None:
+                key = p.notice.process_num
+                if key in seen:
+                    continue
+                seen.add(key)
+            kept.append(p)
+        kept.reverse()
+        return kept
 
     @staticmethod
     def _join_notice_text(items: list) -> str:
@@ -288,8 +319,9 @@ class Notifier:
 
         0.6.5 三道闸之三：渲染前按注册引用跳过 cancelled 条目——
         兜底「flusher 拿走批次之后 cancel 才发生」的窗口。texts 与
-        survivors 一一对应；渲染链路全兜底不可失败（read_log_tail
-        TOCTOU 已在源头修），无 per-item try。
+        survivors 一一对应；无 per-item try——正常路径周期条目已固化
+        快照、完成通知的日志读取在源头兜底，兜底分支的偶发异常由
+        _flusher 外层捕获（详见已知边界）。
         """
         texts, survivors = [], []
         for p in batch:
@@ -304,9 +336,10 @@ class Notifier:
 
         节奏：睡一个聚合窗口 → **原子拿走全部累积并清空队列**（本段
         与渲染均无 await 点，cancel 不可能交错）→ 渲染（过滤已取消）
-        → 全被取消则退出 → 投递（队列已空，新通知直接入队不受本批
-        影响）→ busy 则渲染存活的条目放回队首下轮重试 → ok/fail 批次
-        自然消失（无删除操作）；队列空则退出（下条通知懒启动）。
+        → 全被取消则退出 → 投递（仅 ok/fail 时队列已空，新通知直接
+        入队不受本批影响）→ busy 则将 survivors 与投递期间新入队条目
+        一并折叠后整表替换、下轮重试 → ok/fail 批次自然消失（无删除
+        操作）；队列空则退出（下条通知懒启动）。
         """
         try:
             while True:
@@ -322,8 +355,11 @@ class Notifier:
                     key, text, acc.channel,
                 )
                 if status == "busy":
-                    # 忙：渲染存活的条目放回队首（保持顺序），下轮重新聚合
-                    acc.items[:0] = survivors
+                    # 忙：存活条目与 _deliver_once 期间新入队的条目一并
+                    # 折叠（整表替换，非队首插入），下轮重新聚合
+                    acc.items[:] = self._fold_periodic(
+                        [*survivors, *acc.items]
+                    )
                     logger.info(
                         "proc-tools 会话 %s 忙，%ds 后重试聚合投递",
                         key[2][:30], int(FLUSH_WINDOW_SECONDS),
@@ -440,7 +476,8 @@ class Notifier:
     ) -> tuple:
         """单次提交 console 唤醒（无内部重试，重试节奏归 flusher）。
 
-        ``/console/chat/task`` 端点 409 = 会话忙 → "busy"。
+        ``/console/chat`` 端点 409 且 detail 含 "already running" = 会话忙
+        → "busy"；其余 409（如会话删除中）→ "fail"，防无限忙等。
 
         Returns:
             ("ok"|"busy"|"fail", reason)：fail 时 reason 为具体死因。
@@ -463,20 +500,24 @@ class Notifier:
     def _submit_wake_task(
         agent_id: str, user_id: str, session_id: str, text: str,
     ) -> dict:
-        """同步提交唤醒任务（放 to_thread 跑）。
+        """同步提交 console 唤醒（放 to_thread 跑）。
 
-        user_id 必须是 contextvar 的真实用户维度：``/console/chat/task``
+        user_id 必须是 contextvar 的真实用户维度：``/console/chat``
         用 (session_id, user_id, channel) 三元组**全等**匹配 chat，
         任何一维写死都会在错配时静默新建一个幽灵会话（v0.1.1 实机
         踩坑：写死 "main" 导致通知投递到凭空创建的新 chat）。
 
+        POST /console/chat（相对内核 client base ≡ 绝对 /api/console/chat）
+        拿 200/409 后立即关闭 SSE，run 在后台继续；不写 task_store ⇒
+        宿主 2.3.1.post1 不再为唤醒轮注入 <task-notification> 回执。
+
         Returns:
-            {"ok": True, "task_id": ...} | {"conflict": True} | {"ok": False, "error": ...}
+            {"ok": True} | {"conflict": True} | {"ok": False, "error": ...}
         """
         try:
             from qwenpaw.agents.tools.agent_management import (
+                create_agent_api_client,
                 resolve_agent_api_base_url,
-                submit_agent_chat_task,
             )
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": f"内核客户端不可用: {e}"}
@@ -498,23 +539,32 @@ class Notifier:
             ],
             "request_context": {"source": "process_tools_notice"},
         }
-        base_url = resolve_agent_api_base_url()
+        headers = {"X-Agent-Id": agent_id} if agent_id else {}
+        # 响应压缩中间件缓存响应头直到首个 SSE body，read 需覆盖首事件等待
+        timeout = httpx.Timeout(connect=5, read=120, write=15, pool=5)
         try:
-            resp = submit_agent_chat_task(
-                base_url, payload, to_agent=agent_id, timeout=15,
-            )
+            base_url = resolve_agent_api_base_url()
+            with create_agent_api_client(base_url) as client, client.stream(
+                "POST", "/console/chat", json=payload,
+                headers=headers, timeout=timeout,
+            ) as resp:
+                if resp.status_code == 409:
+                    try:
+                        body = resp.json()
+                        detail = (
+                            body.get("detail") if isinstance(body, dict) else None
+                        )
+                    except Exception:  # noqa: BLE001
+                        # 非 JSON 响应（异常反代/网关）不得折叠成 busy 无限忙等
+                        return {"ok": False, "error": "409: 响应体解析失败"}
+                    # 仅「已有任务在跑」判 busy；会话删除中归 fail 防无限忙等
+                    if not detail or "already running" in str(detail).lower():
+                        return {"conflict": True}
+                    return {"ok": False, "error": f"409: {detail}"}
+                resp.raise_for_status()
+                return {"ok": True}
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": str(e)}
-        if isinstance(resp, dict) and "error" in resp:
-            if resp.get("error") == 409:
-                return {"conflict": True}
-            # submit_agent_chat_task 把 409 的 detail 装进 error 字段
-            if "already running" in str(resp.get("error", "")).lower():
-                return {"conflict": True}
-            return {"ok": False, "error": str(resp.get("error"))}
-        if isinstance(resp, dict) and resp.get("task_id"):
-            return {"ok": True, "task_id": resp["task_id"]}
-        return {"ok": False, "error": f"未知响应: {resp!r}"}
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
     # ── IM 信使（非 console 频道，0.5.0；单次化于 0.6.0）──
 
     async def _messenger_once(
@@ -626,8 +676,17 @@ class Notifier:
                     await asyncio.sleep(notice.interval_seconds)
                     if mp.status != "running":
                         break
+                    try:
+                        text = self.build_periodic_text(mp)
+                    except Exception:  # noqa: BLE001
+                        # 日志读失败等偶发 I/O 不终止周期任务，下轮重试
+                        logger.exception(
+                            "process-tools 周期快照构建失败（跳过本轮）"
+                        )
+                        continue
                     pending = PendingNotice(
                         notice=notice, mp=mp, kind="periodic",
+                        text=text,
                     )
                     await self.deliver(
                         mp.key, pending,
